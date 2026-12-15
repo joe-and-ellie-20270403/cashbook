@@ -288,39 +288,84 @@ var Calc = (function () {
   }
   function daysBetween(a, b) { return Math.round((b - a) / 86400000); }
 
+  function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+  /** 繳款日遇週六、週日順延到下週一（國定假日無法自動判斷） */
+  function nextBizDay(d) {
+    while (d.getDay() === 0 || d.getDay() === 6) d = addDays(d, 1);
+    return d;
+  }
+
   /**
    * 放貸利息試算
-   * settings: loanPrincipal, loanRate(年利率 %), loanPayDay(每月幾號), loanMethod('daily'|'monthly')
-   * daily  = 本金 × 年利率 × 計息天數 / 365（計息天數 = 上一個繳息日到這一個繳息日）
-   * monthly = 本金 × 年利率 / 12
+   * settings: loanPrincipal（放款額度/本金）, loanRate（年利率 %）, loanPayDay（每月幾號繳息）, loanMethod
+   *  - drawn  ：依「動用餘額」按日計息（領多少計多少）。
+   *             每天的動用餘額 = 放款額度 − 當天結束時放貸帳戶的餘額（利息從放貸帳戶扣，所以也算動用）。
+   *             計息期間 = 上一個「表定」繳息日 ～ 這一期「實際」繳息日（遇週末順延，順延的天數也計息）。
+   *             這個算法是用 2026/9～11 三期的實際利息反推出來的，三期都對得上（誤差 1 元內）。
+   *  - daily  ：固定本金按日計息 = 本金 × 年利率 × 天數 ÷ 365
+   *  - monthly：固定本金按月計息 = 本金 × 年利率 ÷ 12
    */
   function interestPlan(data, settings, todayStr) {
     var principal = num(settings.loanPrincipal);
     var rate = num(settings.loanRate);
     var day = num(settings.loanPayDay);
+    var method = settings.loanMethod || 'drawn';
     var today = parseYmd(todayStr);
     var sorted = data.interests.slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
-    var last = sorted[sorted.length - 1] || null;
-    var implied = null;
-    if (sorted.length >= 2 && principal > 0) {
-      var prev = sorted[sorted.length - 2];
-      var d = daysBetween(parseYmd(prev.date), parseYmd(last.date));
-      if (d > 0) implied = num(last.amount) * 365 / d / principal * 100;
-    }
-    var out = { configured: principal > 0 && rate > 0 && day >= 1, lastRecord: last, impliedRate: implied };
+    var loans = (data.loans || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+    var out = { method: method, configured: principal > 0 && day >= 1, lastRecord: sorted[sorted.length - 1] || null, history: [] };
     if (!out.configured) return out;
-    var next = payDateIn(today.getFullYear(), today.getMonth(), day);
-    if (next < today) next = payDateIn(today.getFullYear(), today.getMonth() + 1, day);
-    var prevPay = payDateIn(next.getFullYear(), next.getMonth() - 1, day);
-    var days = daysBetween(prevPay, next);
-    var est = settings.loanMethod === 'monthly' ? principal * rate / 100 / 12 : principal * rate / 100 * days / 365;
-    out.nextPayDate = ymd(next);
-    out.periodStart = ymd(prevPay);
-    out.periodDays = days;
-    out.daysUntil = daysBetween(today, next);
-    out.estimate = Math.round(est);
-    // 這一期是否已經記錄（上一個繳息日之後、含繳息日當天有利息紀錄）
-    out.paidThisPeriod = sorted.some(function (r) { return r.date > ymd(prevPay) && r.date <= ymd(next); });
+
+    function drawnOn(d) {
+      var key = ymd(d), bal = 0, any = false;
+      loans.forEach(function (r) { if (r.date <= key) { bal += num(r.amount); any = true; } });
+      return any ? Math.max(0, principal - bal) : 0;
+    }
+    // 計息期間 [表定上期繳息日, 本期實際繳息日) 的「本金 × 天數」加總
+    function principalDays(from, to) {
+      var s = 0;
+      for (var d = from; d < to; d = addDays(d, 1)) s += method === 'drawn' ? drawnOn(d) : principal;
+      return s;
+    }
+    function estimateFor(nominal) {
+      var actual = nextBizDay(nominal);
+      var start = payDateIn(nominal.getFullYear(), nominal.getMonth() - 1, day);
+      var pd = principalDays(start, actual);
+      var est = method === 'monthly' ? principal * rate / 100 / 12 : pd * rate / 100 / 365;
+      return { start: start, actual: actual, days: daysBetween(start, actual), principalDays: pd, estimate: Math.round(est) };
+    }
+
+    // 每一筆過去的利息：反推實際年利率，並和目前設定的利率比較
+    sorted.forEach(function (r) {
+      var a = parseYmd(r.date);
+      var nominal = payDateIn(a.getFullYear(), a.getMonth(), day);
+      if (nominal > a) nominal = payDateIn(a.getFullYear(), a.getMonth() - 1, day);
+      var start = payDateIn(nominal.getFullYear(), nominal.getMonth() - 1, day);
+      var pd = principalDays(start, addDays(a, 0));
+      out.history.push({
+        date: r.date, amount: num(r.amount), periodStart: ymd(start), days: daysBetween(start, a),
+        impliedRate: pd > 0 ? num(r.amount) * 365 / pd * 100 : null,
+        estimate: rate > 0 ? Math.round(pd * rate / 100 / 365) : null
+      });
+    });
+    var rated = out.history.filter(function (h) { return h.impliedRate; });
+    var last = rated[rated.length - 1];
+    out.impliedRate = last ? last.impliedRate : null;
+    out.drawnNow = method === 'drawn' ? drawnOn(today) : principal;
+    if (!(rate > 0)) { out.configured = false; return out; }
+
+    // 下一期：找第一個「實際繳息日」還沒過去的表定繳息日
+    var nominal = payDateIn(today.getFullYear(), today.getMonth() - 1, day);
+    while (nextBizDay(nominal) < today) nominal = payDateIn(nominal.getFullYear(), nominal.getMonth() + 1, day);
+    var e = estimateFor(nominal);
+    var prevActual = nextBizDay(payDateIn(nominal.getFullYear(), nominal.getMonth() - 1, day));
+    out.nextPayDate = ymd(e.actual);
+    out.periodStart = ymd(e.start);
+    out.periodDays = e.days;
+    out.daysUntil = daysBetween(today, e.actual);
+    out.estimate = e.estimate;
+    // 這一期是否已經記錄：上一期實際繳息日之後、到這一期實際繳息日（含）之間有利息紀錄
+    out.paidThisPeriod = sorted.some(function (r) { return r.date > ymd(prevActual) && r.date <= ymd(e.actual); });
     return out;
   }
 

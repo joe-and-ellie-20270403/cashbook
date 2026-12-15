@@ -543,9 +543,20 @@
         '<div class="kv"><span class="k">本期狀態</span><span class="v">' + (plan.paidThisPeriod ? '<span class="badge closed">已記錄</span>' : '<span class="badge open">尚未記錄</span>') + '</span></div>';
       if (!plan.paidThisPeriod) html += '<button type="button" class="btn btn-primary btn-block" id="plan-pay" style="margin-top:10px">記錄本期利息（帶入預估金額）</button>';
     } else {
-      html += '<div class="hint">輸入放款本金、年利率和每月繳息日，就能預估每期利息，並在繳息日前寄 Email 提醒。</div>';
+      html += '<div class="hint">輸入放款額度、年利率和每月繳息日，就能預估每期利息，並在繳息日前寄 Email 提醒。</div>';
     }
-    if (plan.impliedRate) html += '<div class="hint" style="margin-top:8px">依最近兩筆紀錄推算的實際年利率約 ' + plan.impliedRate.toFixed(3) + '%' + (n(set.loanPrincipal) ? '（以本金 ' + money(set.loanPrincipal) + ' 計算）' : '') + '</div>';
+    if (plan.method === 'drawn' && plan.drawnNow != null && n(set.loanPrincipal)) {
+      html += '<div class="kv"><span class="k">目前動用金額</span><span class="v">' + money(plan.drawnNow) + '</span></div>';
+    }
+    if (plan.history && plan.history.length && plan.method === 'drawn') {
+      // 歷次利息：實付 vs. 依設定利率試算，並反推當期實際年利率
+      html += '<div class="card-title" style="margin-top:14px">歷次利息對照</div><div class="table-wrap"><table class="data"><thead><tr><th>繳息日</th><th>天數</th><th>實付</th><th>試算</th><th>推算年利率</th></tr></thead><tbody>' +
+        plan.history.slice().reverse().map(function (h) {
+          return '<tr><td>' + h.date + '</td><td>' + h.days + '</td><td>' + money(h.amount) + '</td><td>' + (h.estimate != null ? money(h.estimate) : '—') +
+            '</td><td>' + (h.impliedRate ? h.impliedRate.toFixed(3) + '%' : '—') + '</td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<div class="hint">推算年利率 = 實付利息 × 365 ÷（計息期間每天動用金額的加總）。若和銀行利率差很多，通常是放貸明細少記了某筆動用或還款。</div>';
+    }
     html += '</div>';
     html += '<div class="stat-grid">' + stat('累計已付利息', money(total)) + stat('紀錄筆數', rows.length + ' 筆') + '</div>' +
       filterBar('interest') + '<div id="list"></div>';
@@ -590,10 +601,11 @@
   function loanTermsForm() {
     var s = settings();
     openSheet('放款條件', '<form>' +
-      F('放款本金', 'loanPrincipal', 'number', s.loanPrincipal || '', 'min="0"') +
-      F('年利率（%）', 'loanRate', 'number', s.loanRate || '', 'min="0" step="0.001"', '例如 2.5 代表年利率 2.5%') +
+      F('放款額度', 'loanPrincipal', 'number', s.loanPrincipal || '', 'min="0"', '銀行撥進放貸帳戶的總額（例如彰銀放款 31,601,000）') +
+      F('年利率（%）', 'loanRate', 'number', s.loanRate || '', 'min="0" step="any"', '例如 2.9 代表年利率 2.9%，可輸入到小數點後 4 位') +
       F('每月繳息日', 'loanPayDay', 'number', s.loanPayDay || 20, 'min="1" max="31" step="1"', '月底沒有這一天時，用該月最後一天') +
-      Sel('計息方式', 'loanMethod', [['daily', '按日計息（本金×年利率×天數÷365）'], ['monthly', '按月計息（本金×年利率÷12）']], s.loanMethod || 'daily') +
+      Sel('計息方式', 'loanMethod', [['drawn', '動用多少計多少（按日計息）'], ['daily', '整筆額度按日計息'], ['monthly', '整筆額度按月計息']], s.loanMethod || 'drawn') +
+      '<div class="hint" style="margin-bottom:10px">「動用多少計多少」：每天的動用金額 = 放款額度 − 放貸帳戶當天的餘額，利息 = 每天動用金額加總 × 年利率 ÷ 365。繳息日遇週末順延，順延的天數也計息。</div>' +
       F('提前幾天寄 Email 提醒', 'interestRemindDays', 'number', s.interestRemindDays, 'min="0" max="15" step="1"') +
       '<button class="btn btn-primary btn-block" type="submit">儲存</button></form>', function (b) {
       onSubmit(b, function (o) { return write('saveSettings', [o], '已儲存'); });
