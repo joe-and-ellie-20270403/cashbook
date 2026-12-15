@@ -1,0 +1,1239 @@
+/* 勤洋金流 App（PWA）
+ * 資料都在 Google Sheet，透過 Apps Script API 讀寫；計算邏輯在 calc.js（與後端共用）。
+ */
+(function () {
+  'use strict';
+
+  var LS = { url: 'qy_api_url', token: 'qy_token', cache: 'qy_cache', stocks: 'qy_stocklist' };
+  var PAGE = 30;
+  var S = {
+    cfg: { url: localStorage.getItem(LS.url) || '', token: localStorage.getItem(LS.token) || '' },
+    data: null, tab: localStorage.getItem('qy_tab') || 'dashboard', broker: null, stockView: 'open',
+    filters: {}, shown: {}, offline: false, loading: false, syncedAt: null, stockList: null,
+    reportYear: null, reportTable: false
+  };
+  var TABS = [
+    ['dashboard', '📊', '總覽'], ['loan', '🏦', '放貸'], ['interest', '💰', '利息'],
+    ['account', '🧾', '帳目'], ['stock', '📈', '證券'], ['report', '📑', '報表']
+  ];
+  var CAT = Calc.CATEGORY_LABELS;
+
+  // ========================= 小工具 =========================
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function n(v) { return Calc.num(v); }
+  function money(v, sign) {
+    var x = Math.round(n(v));
+    var s = Math.abs(x).toLocaleString('zh-TW');
+    if (x < 0) return '-' + s;
+    return (sign && x > 0 ? '+' : '') + s;
+  }
+  function pct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
+  function tone(v) { return v > 0 ? 'pos' : v < 0 ? 'neg' : ''; }
+  function localToday() {
+    var d = new Date();
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function today() { return localToday(); }
+  function settings() { return (S.data && S.data.settings) || {}; }
+  function threshold() { return n(settings().maintThreshold) || 130; }
+  function brokers() { return (S.data && S.data.brokers) || []; }
+  function brokerName(id) { var b = brokers().filter(function (x) { return x.id === id; })[0]; return b ? b.name : id; }
+  function priceOf(code) { var p = code && S.data.prices && S.data.prices[code]; return p ? p.price : null; }
+  function qtyText(r) { return (r.qty === null || r.qty === '' ? '' : r.qty) + (r.unit || ''); }
+
+  var toastTimer;
+  function toast(msg, err) {
+    var t = $('#toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (err ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = 'toast'; }, err ? 4200 : 2200);
+  }
+  function busy(on, text) {
+    var el = $('#busy');
+    if (!on) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'busy'; el.className = 'busy';
+      document.body.appendChild(el);
+    }
+    el.innerHTML = '<div class="box"><span class="spinner"></span>' + esc(text || '處理中…') + '</div>';
+  }
+
+  // ========================= API =========================
+  function api(action) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    if (window.__mockApi) return window.__mockApi(action, args, S.cfg.token);
+    return fetch(S.cfg.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ token: S.cfg.token, action: action, args: args })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('連線失敗（' + res.status + '）');
+      return res.json();
+    }).then(function (j) {
+      if (!j.ok) { var e = new Error(j.error || '發生錯誤'); e.code = j.code; throw e; }
+      return j;
+    });
+  }
+
+  function setData(data) {
+    S.data = data;
+    S.syncedAt = new Date();
+    S.offline = false;
+    try { localStorage.setItem(LS.cache, JSON.stringify({ at: Date.now(), data: data })); } catch (e) { /* 空間不足就算了 */ }
+    if (!S.broker || !brokers().some(function (b) { return b.id === S.broker; })) S.broker = brokers()[0] ? brokers()[0].id : null;
+  }
+
+  function refresh(showBusy) {
+    if (S.loading) return Promise.resolve();
+    S.loading = true;
+    if (showBusy) busy(true, '讀取資料…');
+    renderStatus();
+    return api('getAll').then(function (j) {
+      setData(j.data);
+      render();
+    }).catch(function (e) {
+      if (e.code === 'AUTH') { toast('存取金鑰錯誤，請重新設定', true); S.cfg.token = ''; localStorage.removeItem(LS.token); render(); return; }
+      S.offline = true;
+      toast('無法連線：' + e.message, true);
+    }).then(function () {
+      S.loading = false;
+      busy(false);
+      renderStatus();
+    });
+  }
+
+  /** 寫入動作：成功後用回傳的最新資料重畫畫面 */
+  function write(action, args, okMsg) {
+    busy(true, '儲存中…');
+    return api.apply(null, [action].concat(args)).then(function (j) {
+      setData(j.data);
+      closeSheet();
+      render();
+      if (okMsg) toast(okMsg);
+      return j.result;
+    }).catch(function (e) {
+      toast(e.message, true);
+      throw e;
+    }).then(function (r) { busy(false); return r; }, function (e) { busy(false); throw e; });
+  }
+
+  function loadStockList() {
+    if (S.stockList) return Promise.resolve(S.stockList);
+    try {
+      var c = JSON.parse(localStorage.getItem(LS.stocks) || 'null');
+      if (c && Date.now() - c.at < 7 * 86400000 && c.list.length) { S.stockList = c.list; return Promise.resolve(c.list); }
+    } catch (e) { /* 忽略 */ }
+    return api('stockList').then(function (j) {
+      S.stockList = j.data;
+      try { localStorage.setItem(LS.stocks, JSON.stringify({ at: Date.now(), list: j.data })); } catch (e) { /* 忽略 */ }
+      return j.data;
+    }).catch(function () { return []; });
+  }
+
+  // ========================= 底部彈出視窗 =========================
+  function openSheet(title, html, mount) {
+    closeSheet();
+    var bd = document.createElement('div');
+    bd.className = 'sheet-backdrop';
+    bd.id = 'sheet';
+    bd.innerHTML = '<div class="sheet" role="dialog" aria-label="' + esc(title) + '"><div class="sheet-head"><div class="t">' +
+      esc(title) + '</div><button type="button" data-close aria-label="關閉">✕</button></div><div class="sheet-body">' + html + '</div></div>';
+    bd.addEventListener('click', function (e) { if (e.target === bd || e.target.hasAttribute('data-close')) closeSheet(); });
+    document.body.appendChild(bd);
+    document.body.style.overflow = 'hidden';
+    if (mount) mount($('.sheet-body', bd));
+  }
+  function closeSheet() {
+    var s = $('#sheet');
+    if (s) s.remove();
+    document.body.style.overflow = '';
+  }
+
+  // ========================= 表單元件 =========================
+  function F(label, name, type, value, extra, help) {
+    var v = value === null || value === undefined ? '' : value;
+    var attrs = extra || '';
+    if (type === 'number' && attrs.indexOf('step') < 0) attrs += ' step="any" inputmode="decimal"';
+    return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label>' +
+      '<input id="f-' + name + '" name="' + name + '" type="' + (type || 'text') + '" value="' + esc(v) + '" ' + attrs + '>' +
+      (help ? '<div class="help">' + help + '</div>' : '') + '</div>';
+  }
+  function Sel(label, name, opts, value, extra, help) {
+    return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><select id="f-' + name + '" name="' + name + '" ' + (extra || '') + '>' +
+      opts.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(value) ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') +
+      '</select>' + (help ? '<div class="help">' + help + '</div>' : '') + '</div>';
+  }
+  function Seg(name, opts, value) {
+    return '<input type="hidden" name="' + name + '" value="' + esc(value) + '"><div class="seg" data-seg="' + name + '">' +
+      opts.map(function (o) { return '<button type="button" data-v="' + esc(o[0]) + '" class="' + (o[0] === value ? 'active' : '') + '">' + esc(o[1]) + '</button>'; }).join('') + '</div>';
+  }
+  function bindSeg(root, onChange) {
+    $$('[data-seg]', root).forEach(function (seg) {
+      seg.addEventListener('click', function (e) {
+        var b = e.target.closest('button[data-v]');
+        if (!b) return;
+        $$('button', seg).forEach(function (x) { x.classList.toggle('active', x === b); });
+        var input = $('input[name="' + seg.getAttribute('data-seg') + '"]', root);
+        input.value = b.getAttribute('data-v');
+        if (onChange) onChange(input.name, input.value);
+      });
+    });
+  }
+  function formObj(form) {
+    var o = {};
+    $$('input[name], select[name], textarea[name]', form).forEach(function (el) {
+      if (el.type === 'checkbox') { if (el.checked) (o[el.name] = o[el.name] || []).push(el.value); }
+      else o[el.name] = el.value.trim();
+    });
+    return o;
+  }
+  function onSubmit(root, fn) {
+    var form = $('form', root);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = $('button[type="submit"]', form);
+      if (btn) btn.disabled = true;
+      Promise.resolve().then(function () { return fn(formObj(form), form); })
+        .catch(function () { /* 已顯示錯誤 */ })
+        .then(function () { if (btn) btn.disabled = false; });
+    });
+  }
+  function confirmDelete(msg, action, args) {
+    if (!window.confirm(msg + '\n\n刪除後可以到「設定 → 回收桶」復原。')) return;
+    write(action, args, '已刪除，可在回收桶復原').catch(function () { /* 已顯示錯誤 */ });
+  }
+
+  // ========================= 篩選 =========================
+  function filterState(key) {
+    if (!S.filters[key]) S.filters[key] = { q: '', from: '', to: '', cat: '', open: false };
+    return S.filters[key];
+  }
+  function filterBar(key, extraHtml) {
+    var f = filterState(key);
+    var active = f.from || f.to || f.cat;
+    return '<div class="filter-bar"><input type="search" placeholder="搜尋…" data-filter="' + key + '" data-k="q" value="' + esc(f.q) + '">' +
+      '<button type="button" data-filter-toggle="' + key + '" class="' + (active ? 'on' : '') + '">篩選' + (active ? '・已套用' : '') + '</button></div>' +
+      '<div class="filter-more" data-filter-more="' + key + '"' + (f.open ? '' : ' hidden') + '>' +
+      '<div class="row2"><div class="field"><label>開始日期</label><input type="date" data-filter="' + key + '" data-k="from" value="' + esc(f.from) + '"></div>' +
+      '<div class="field"><label>結束日期</label><input type="date" data-filter="' + key + '" data-k="to" value="' + esc(f.to) + '"></div></div>' +
+      (extraHtml || '') +
+      '<div class="btn-row" style="margin:0 0 10px"><button type="button" class="btn btn-outline btn-sm" data-filter-clear="' + key + '">清除篩選</button></div></div>';
+  }
+  function bindFilters(root, key, rerender) {
+    $$('[data-filter="' + key + '"]', root).forEach(function (el) {
+      el.addEventListener(el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input', function () {
+        filterState(key)[el.getAttribute('data-k')] = el.value;
+        S.shown[key] = PAGE;
+        rerender();
+        var btn = $('[data-filter-toggle="' + key + '"]', root);
+        var f = filterState(key);
+        var active = f.from || f.to || f.cat;
+        btn.classList.toggle('on', !!active);
+        btn.textContent = '篩選' + (active ? '・已套用' : '');
+      });
+    });
+    var t = $('[data-filter-toggle="' + key + '"]', root);
+    if (t) t.addEventListener('click', function () {
+      var f = filterState(key); f.open = !f.open;
+      $('[data-filter-more="' + key + '"]', root).hidden = !f.open;
+    });
+    var c = $('[data-filter-clear="' + key + '"]', root);
+    if (c) c.addEventListener('click', function () {
+      S.filters[key] = { q: '', from: '', to: '', cat: '', open: true };
+      renderView();
+    });
+  }
+  function applyFilter(rows, key, opts) {
+    var f = filterState(key);
+    var q = f.q.toLowerCase();
+    return rows.filter(function (r) {
+      var d = r[opts.date] || '';
+      if (f.from && d < f.from) return false;
+      if (f.to && d > f.to) return false;
+      if (f.cat && opts.cat && !opts.cat(r, f.cat)) return false;
+      if (q) {
+        var hay = opts.text.map(function (k) { return r[k]; }).join(' ').toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+  function pagedList(key, rows, itemFn, emptyText) {
+    var shown = S.shown[key] || PAGE;
+    if (!rows.length) return '<div class="empty-hint">' + (emptyText || '沒有紀錄') + '</div>';
+    var html = rows.slice(0, shown).map(itemFn).join('');
+    if (rows.length > shown) {
+      html += '<button type="button" class="btn btn-outline btn-block more-btn" data-more="' + key + '">顯示更多（還有 ' + (rows.length - shown) + ' 筆）</button>';
+    }
+    return html;
+  }
+  function bindMore(root, key, rerender) {
+    root.addEventListener('click', function (e) {
+      var b = e.target.closest('[data-more="' + key + '"]');
+      if (!b) return;
+      S.shown[key] = (S.shown[key] || PAGE) + PAGE;
+      rerender();
+    });
+  }
+  function byDateDesc(field) { return function (a, b) { return (a[field] || '') < (b[field] || '') ? 1 : (a[field] || '') > (b[field] || '') ? -1 : 0; }; }
+
+  // ========================= 主畫面 =========================
+  var root = document.getElementById('app');
+
+  function render() {
+    if (!S.cfg.url || !S.cfg.token) { renderSetup(); return; }
+    if (!S.data) {
+      root.innerHTML = topbarHtml() + '<div class="view"><div class="empty-hint">讀取中…</div></div>';
+      bindTopbar();
+      return;
+    }
+    root.innerHTML = topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
+      (fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
+      '<nav class="bottom-nav">' + TABS.map(function (t) {
+        return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + t[1] + '</span>' + t[2] + '</button>';
+      }).join('') + '</nav>';
+    bindTopbar();
+    $$('.bottom-nav button', root).forEach(function (b) {
+      b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+    });
+    var fab = $('#fab');
+    if (fab) fab.addEventListener('click', fabFor(S.tab));
+    renderStatus();
+    renderView();
+  }
+
+  function topbarHtml() {
+    return '<header class="topbar"><span class="title">勤洋金流</span>' +
+      '<button type="button" class="icon-btn" id="btn-refresh" aria-label="重新整理">↻</button>' +
+      '<button type="button" class="icon-btn" id="btn-settings" aria-label="設定">⚙︎</button></header>';
+  }
+  function bindTopbar() {
+    var r = $('#btn-refresh'), s = $('#btn-settings');
+    if (r) r.addEventListener('click', function () { refresh(true); });
+    if (s) s.addEventListener('click', openSettings);
+  }
+  function renderStatus() {
+    var el = $('#status-line');
+    if (!el) return;
+    if (S.loading) { el.className = 'status-line'; el.textContent = '同步中…'; return; }
+    if (S.offline) { el.className = 'status-line offline'; el.textContent = '目前離線，顯示的是上次同步的資料，無法新增或修改'; return; }
+    el.className = 'status-line';
+    el.textContent = S.syncedAt ? '已同步 ' + S.syncedAt.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' }) : '';
+  }
+  function switchTab(tab) {
+    S.tab = tab;
+    localStorage.setItem('qy_tab', tab);
+    render();
+    window.scrollTo(0, 0);
+  }
+  function fabFor(tab) {
+    return { loan: function () { loanForm(); }, interest: function () { interestForm(); }, account: function () { accountForm(); }, stock: stockMenu }[tab] || null;
+  }
+  function renderView() {
+    var v = $('#view');
+    if (!v) return;
+    ({ dashboard: viewDashboard, loan: viewLoan, interest: viewInterest, account: viewAccount, stock: viewStock, report: viewReport }[S.tab] || viewDashboard)(v);
+  }
+
+  // ========================= 第一次設定 =========================
+  function renderSetup() {
+    root.innerHTML = '<div class="setup"><h1>勤洋金流</h1><p class="hint">第一次使用，請輸入 Apps Script 部署後的「網頁應用程式網址」與「存取金鑰」。這兩個值只會存在這支手機上。</p>' +
+      '<form class="card" id="setup-form">' +
+      F('API 網址', 'url', 'url', S.cfg.url, 'required placeholder="https://script.google.com/macros/s/…/exec"') +
+      F('存取金鑰', 'token', 'password', '', 'required autocomplete="off"') +
+      '<button class="btn btn-primary btn-block" type="submit">連線</button></form></div>';
+    onSubmit(root, function (o) {
+      S.cfg = { url: o.url, token: o.token };
+      busy(true, '連線中…');
+      return api('getAll').then(function (j) {
+        localStorage.setItem(LS.url, o.url);
+        localStorage.setItem(LS.token, o.token);
+        setData(j.data);
+        busy(false);
+        render();
+        toast('連線成功');
+      }).catch(function (e) {
+        busy(false);
+        S.cfg.token = '';
+        toast(e.code === 'AUTH' ? '存取金鑰錯誤' : '無法連線：' + e.message, true);
+      });
+    });
+  }
+
+  // ========================= 總覽 =========================
+  function stat(label, value, cls, sub, wide) {
+    return '<div class="stat' + (wide ? ' wide' : '') + '"><div class="label">' + esc(label) + '</div><div class="value ' + (cls || '') + '">' + value + '</div>' +
+      (sub ? '<div class="sub">' + sub + '</div>' : '') + '</div>';
+  }
+
+  function marginAlerts() {
+    var out = [];
+    S.data.stocks.forEach(function (r) {
+      if (r.kind !== '股票' || r.status !== '持有中' || r.method !== '融資') return;
+      var v = Calc.valuation(r, priceOf(r.code), threshold());
+      if (v && v.maintenance !== null && v.maintenance < threshold()) out.push({ r: r, v: v });
+    });
+    return out;
+  }
+
+  function latestPriceTime() {
+    var t = '';
+    Object.keys(S.data.prices || {}).forEach(function (k) { var p = S.data.prices[k]; if (p.time > t) t = p.time; });
+    return t;
+  }
+
+  function viewDashboard(v) {
+    var D = S.data, d = Calc.dashboard(D), set = settings();
+    var ps = Calc.profitShare(D, set.profitShareMine);
+    var plan = Calc.interestPlan(D, set, today());
+    var alerts = marginAlerts();
+    var unpriced = d.brokers.reduce(function (s, b) { return s + b.unpricedCount; }, 0);
+    var html = '';
+
+    if (alerts.length) {
+      html += '<div class="danger-box"><b>⚠ 融資維持率低於 ' + threshold() + '%</b><br>' + alerts.map(function (a) {
+        return esc(brokerName(a.r.broker)) + ' ' + esc(a.r.name) + '（' + a.r.buyDate + '）維持率 ' + a.v.maintenance.toFixed(1) + '%，建議補繳約 ' + money(Math.ceil(a.v.needed));
+      }).join('<br>') + '</div>';
+    }
+    if (plan.configured && !plan.paidThisPeriod && plan.daysUntil <= 7) {
+      html += '<div class="warn-box">💰 ' + (plan.daysUntil === 0 ? '今天' : plan.daysUntil + ' 天後（' + plan.nextPayDate + '）') +
+        '要繳放款利息，預估 ' + money(plan.estimate) + ' 元 <button type="button" class="btn btn-secondary btn-sm" id="dash-pay" style="margin-left:6px">記錄</button></div>';
+    }
+
+    html += '<div class="section-label">證券部位</div><div class="stat-grid">' +
+      stat('持股淨市值', money(d.totalNetMarketValue), '', unpriced ? unpriced + ' 筆沒有股價，未計入' : '市值扣除融資金額') +
+      stat('未實現損益', money(d.totalUnrealized, true), tone(d.totalUnrealized), d.totalOpenCost ? '持有成本 ' + money(d.totalOpenCost) : '') +
+      stat('已實現損益', money(d.totalRealizedPnl, true), tone(d.totalRealizedPnl)) +
+      stat('證券帳戶現金', money(d.totalCash), d.totalCash < 0 ? 'warn-text' : '', '可再投資餘額合計') +
+      '</div>';
+
+    html += d.brokers.map(function (b) {
+      return '<div class="list-item" data-broker="' + esc(b.id) + '"><div class="row"><div class="main">' + esc(b.name) +
+        '<span class="badge">持有 ' + b.openCount + ' 筆</span></div><div class="amount ' + tone(b.unrealized) + '">' + money(b.unrealized, true) + '</div></div>' +
+        '<div class="sub">可轉出 ' + money(b.transferableCash) + ' · 可再投資 <span class="' + (b.availableCash < 0 ? 'warn-text' : '') + '">' + money(b.availableCash) + '</span> · 已實現 ' + money(b.realizedPnl, true) + '</div></div>';
+    }).join('');
+    var pt = latestPriceTime();
+    html += '<div class="hint" style="margin:2px 4px 0">股價時間：' + (pt || '尚未取得') + '　<button type="button" class="card-title link" id="dash-prices" style="display:inline">更新股價</button></div>';
+
+    html += '<div class="section-label">放貸與費用</div><div class="stat-grid">' +
+      stat('放貸帳戶餘額', money(d.loanBalance)) +
+      stat('累計已付利息', money(d.totalInterest)) +
+      stat('借款相關費用', money(d.accountByCategory.loanfee), '', '其他費用 ' + money(d.accountByCategory.other)) +
+      stat('撥給勤洋營運資金', money(d.accountByCategory.ops)) +
+      (d.totalFee || d.totalTax ? stat('交易成本（參考）', money(d.totalFee + d.totalTax), '', '手續費 ' + money(d.totalFee) + ' · 證交稅 ' + money(d.totalTax), true) : '') +
+      '</div>';
+
+    html += '<div class="card"><div class="card-title">分潤試算<button type="button" class="link" id="ps-edit">調整比例</button></div>' +
+      '<div class="kv"><span class="k">已實現損益（台新＋彰銀…）</span><span class="v ' + tone(ps.totalRealizedPnl) + '">' + money(ps.totalRealizedPnl, true) + '</span></div>' +
+      '<div class="kv"><span class="k">－ 累計已付利息</span><span class="v">' + money(ps.totalInterest) + '</span></div>' +
+      '<div class="kv"><span class="k">－ 借款相關費用</span><span class="v">' + money(ps.totalLoanFee) + '</span></div>' +
+      '<div class="kv"><span class="k"><b>可分潤淨利</b></span><span class="v ' + tone(ps.netProfit) + '">' + money(ps.netProfit, true) + '</span></div>' +
+      '<div class="kv"><span class="k">我（' + ps.myShare + '%）</span><span class="v ' + tone(ps.myAmount) + '">' + money(ps.myAmount, true) + '</span></div>' +
+      '<div class="kv"><span class="k">勤洋（' + ps.partnerShare + '%）</span><span class="v ' + tone(ps.partnerAmount) + '">' + money(ps.partnerAmount, true) + '</span></div>' +
+      '<div class="hint" style="margin-top:8px">只算已經賣掉變現的損益；利息與借款相關費用先還給你，剩下才依比例分配。</div></div>';
+
+    v.innerHTML = html;
+    $$('[data-broker]', v).forEach(function (el) {
+      el.addEventListener('click', function () { S.broker = el.getAttribute('data-broker'); switchTab('stock'); });
+    });
+    var pay = $('#dash-pay', v);
+    if (pay) pay.addEventListener('click', function () { interestForm(null, plan); });
+    $('#dash-prices', v).addEventListener('click', function () { write('refreshPrices', [], '股價已更新'); });
+    $('#ps-edit', v).addEventListener('click', function () {
+      openSheet('分潤比例', '<form>' + F('我的分潤比例（%）', 'mine', 'number', set.profitShareMine, 'min="0" max="100" required', '勤洋的比例 = 100 − 我的比例') +
+        '<button class="btn btn-primary btn-block" type="submit">儲存</button></form>', function (b) {
+        onSubmit(b, function (o) { return write('saveSettings', [{ profitShareMine: o.mine }], '已儲存'); });
+      });
+    });
+  }
+
+  // ========================= 放貸 =========================
+  function viewLoan(v) {
+    var rows = S.data.loans.slice().sort(byDateDesc('date'));
+    var inSum = 0, outSum = 0;
+    rows.forEach(function (r) { if (n(r.amount) > 0) inSum += n(r.amount); else outSum += -n(r.amount); });
+    v.innerHTML = '<div class="stat-grid">' + stat('放貸帳戶餘額', money(inSum - outSum), '', '', true) +
+      stat('入帳合計', money(inSum)) + stat('出帳合計', money(outSum)) + '</div>' +
+      filterBar('loan', Sel('類型', 'cat', [['', '全部'], ['in', '入帳'], ['out', '出帳'], ['interest', '利息連動'], ['stock', '證券同步']], filterState('loan').cat, 'data-filter="loan" data-k="cat"')) +
+      '<div id="list"></div>';
+    var list = $('#list', v);
+    function draw() {
+      var fr = applyFilter(rows, 'loan', {
+        date: 'date', text: ['note', 'amount'], cat: function (r, c) {
+          return c === 'in' ? n(r.amount) > 0 : c === 'out' ? n(r.amount) < 0 : r.srcType === c;
+        }
+      });
+      list.innerHTML = filterSummary(fr, 'amount') + pagedList('loan', fr, function (r) {
+        var badge = r.srcType === 'interest' ? '<span class="badge">利息連動</span>' : r.srcType === 'stock' ? '<span class="badge">證券同步</span>' : '';
+        return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.note || '放貸金流') + badge + '</div>' +
+          '<div class="amount ' + tone(r.amount) + '">' + money(r.amount, true) + '</div></div><div class="sub">' + r.date + '</div></div>';
+      });
+    }
+    draw();
+    bindFilters(v, 'loan', draw);
+    bindMore(list, 'loan', draw);
+    list.addEventListener('click', function (e) {
+      var it = e.target.closest('.list-item');
+      if (!it) return;
+      var r = S.data.loans.filter(function (x) { return x.id === it.getAttribute('data-id'); })[0];
+      if (r) loanForm(r);
+    });
+  }
+  function filterSummary(rows, field) {
+    var total = rows.reduce(function (s, r) { return s + n(r[field]); }, 0);
+    return '<div class="filter-summary">共 ' + rows.length + ' 筆，合計 ' + money(total) + '</div>';
+  }
+
+  function loanForm(r) {
+    if (r && r.srcType) {
+      var where = r.srcType === 'interest' ? '利息' : '證券';
+      openSheet('放貸紀錄', '<div class="card"><div class="kv"><span class="k">日期</span><span class="v">' + r.date + '</span></div>' +
+        '<div class="kv"><span class="k">金額</span><span class="v">' + money(r.amount, true) + '</span></div>' +
+        '<div class="kv"><span class="k">備註</span><span class="v">' + esc(r.note) + '</span></div></div>' +
+        '<div class="warn-box">這筆是「' + where + '」頁面自動產生的連動紀錄，請到' + where + '頁面修改或刪除。</div>' +
+        '<button type="button" class="btn btn-secondary btn-block" id="go">前往' + where + '頁面</button>', function (b) {
+        $('#go', b).addEventListener('click', function () {
+          closeSheet();
+          if (r.srcType === 'stock') {
+            var s = S.data.stocks.filter(function (x) { return x.id === r.srcId; })[0];
+            if (s) S.broker = s.broker;
+            S.stockView = 'history';
+          }
+          switchTab(r.srcType === 'interest' ? 'interest' : 'stock');
+        });
+      });
+      return;
+    }
+    var amt = r ? n(r.amount) : 0;
+    openSheet(r ? '修改放貸紀錄' : '新增放貸金流', '<form>' +
+      Seg('dir', [['in', '入帳（+）'], ['out', '出帳（−）']], amt < 0 ? 'out' : 'in') +
+      F('日期', 'date', 'date', r ? r.date : today(), 'required') +
+      F('金額', 'amount', 'number', r ? Math.abs(amt) : '', 'required min="0" placeholder="例如 5000000"') +
+      F('備註', 'note', 'text', r ? r.note : '', 'placeholder="例如：轉提台新證券戶"') +
+      '<button class="btn btn-primary btn-block" type="submit">' + (r ? '儲存' : '新增') + '</button>' +
+      (r ? '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button>' : '') + '</form>', function (b) {
+      bindSeg(b);
+      onSubmit(b, function (o) {
+        var data = { date: o.date, amount: (o.dir === 'out' ? -1 : 1) * Math.abs(Number(o.amount)), note: o.note };
+        return r ? write('updateLoan', [r.id, data], '已儲存') : write('addLoan', [data], '已新增');
+      });
+      if (r) $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除這筆放貸紀錄？', 'deleteLoan', [r.id]); });
+    });
+  }
+
+  // ========================= 利息 =========================
+  function viewInterest(v) {
+    var set = settings();
+    var plan = Calc.interestPlan(S.data, set, today());
+    var rows = S.data.interests.slice().sort(byDateDesc('date'));
+    var total = rows.reduce(function (s, r) { return s + n(r.amount); }, 0);
+    var html = '<div class="card"><div class="card-title">繳息試算<button type="button" class="link" id="plan-set">設定</button></div>';
+    if (plan.configured) {
+      html += '<div class="kv"><span class="k">下次繳息日</span><span class="v">' + plan.nextPayDate + (plan.daysUntil === 0 ? '（今天）' : '（' + plan.daysUntil + ' 天後）') + '</span></div>' +
+        '<div class="kv"><span class="k">預估利息</span><span class="v">' + money(plan.estimate) + '</span></div>' +
+        '<div class="kv"><span class="k">計息期間</span><span class="v">' + plan.periodStart + ' ～ ' + plan.nextPayDate + '（' + plan.periodDays + ' 天）</span></div>' +
+        '<div class="kv"><span class="k">本期狀態</span><span class="v">' + (plan.paidThisPeriod ? '<span class="badge closed">已記錄</span>' : '<span class="badge open">尚未記錄</span>') + '</span></div>';
+      if (!plan.paidThisPeriod) html += '<button type="button" class="btn btn-primary btn-block" id="plan-pay" style="margin-top:10px">記錄本期利息（帶入預估金額）</button>';
+    } else {
+      html += '<div class="hint">輸入放款本金、年利率和每月繳息日，就能預估每期利息，並在繳息日前寄 Email 提醒。</div>';
+    }
+    if (plan.impliedRate) html += '<div class="hint" style="margin-top:8px">依最近兩筆紀錄推算的實際年利率約 ' + plan.impliedRate.toFixed(3) + '%' + (n(set.loanPrincipal) ? '（以本金 ' + money(set.loanPrincipal) + ' 計算）' : '') + '</div>';
+    html += '</div>';
+    html += '<div class="stat-grid">' + stat('累計已付利息', money(total)) + stat('紀錄筆數', rows.length + ' 筆') + '</div>' +
+      filterBar('interest') + '<div id="list"></div>';
+    v.innerHTML = html;
+    var list = $('#list', v);
+    function draw() {
+      var fr = applyFilter(rows, 'interest', { date: 'date', text: ['note', 'amount'] });
+      list.innerHTML = filterSummary(fr, 'amount') + pagedList('interest', fr, function (r) {
+        return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">放款利息' + (r.note ? '<span class="badge">' + esc(r.note) + '</span>' : '') + '</div>' +
+          '<div class="amount">' + money(r.amount) + '</div></div><div class="sub">' + r.date + (r.loanId ? ' · 已同步到放貸' : '') + '</div></div>';
+      });
+    }
+    draw();
+    bindFilters(v, 'interest', draw);
+    bindMore(list, 'interest', draw);
+    list.addEventListener('click', function (e) {
+      var it = e.target.closest('.list-item');
+      if (!it) return;
+      var r = S.data.interests.filter(function (x) { return x.id === it.getAttribute('data-id'); })[0];
+      if (r) interestForm(r);
+    });
+    $('#plan-set', v).addEventListener('click', loanTermsForm);
+    var pay = $('#plan-pay', v);
+    if (pay) pay.addEventListener('click', function () { interestForm(null, plan); });
+  }
+
+  function interestForm(r, plan) {
+    openSheet(r ? '修改利息紀錄' : '新增放款利息', '<form>' +
+      F('日期', 'date', 'date', r ? r.date : (plan && plan.nextPayDate && plan.daysUntil <= 7 ? plan.nextPayDate : today()), 'required') +
+      F('利息金額', 'amount', 'number', r ? r.amount : (plan && plan.estimate ? plan.estimate : ''), 'required min="0"', plan && plan.estimate && !r ? '已帶入預估金額，請改成銀行實際扣款金額' : '') +
+      F('備註（選填）', 'note', 'text', r ? r.note : '') +
+      '<div class="hint" style="margin-bottom:10px">會自動在放貸明細新增（或同步修改）一筆對應的利息支出。</div>' +
+      '<button class="btn btn-primary btn-block" type="submit">' + (r ? '儲存' : '新增') + '</button>' +
+      (r ? '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button>' : '') + '</form>', function (b) {
+      onSubmit(b, function (o) {
+        return r ? write('updateInterest', [r.id, o], '已儲存') : write('addInterest', [o], '已新增');
+      });
+      if (r) $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除這筆利息？放貸明細中對應的紀錄也會一起刪除。', 'deleteInterest', [r.id]); });
+    });
+  }
+
+  function loanTermsForm() {
+    var s = settings();
+    openSheet('放款條件', '<form>' +
+      F('放款本金', 'loanPrincipal', 'number', s.loanPrincipal || '', 'min="0"') +
+      F('年利率（%）', 'loanRate', 'number', s.loanRate || '', 'min="0" step="0.001"', '例如 2.5 代表年利率 2.5%') +
+      F('每月繳息日', 'loanPayDay', 'number', s.loanPayDay || 20, 'min="1" max="31" step="1"', '月底沒有這一天時，用該月最後一天') +
+      Sel('計息方式', 'loanMethod', [['daily', '按日計息（本金×年利率×天數÷365）'], ['monthly', '按月計息（本金×年利率÷12）']], s.loanMethod || 'daily') +
+      F('提前幾天寄 Email 提醒', 'interestRemindDays', 'number', s.interestRemindDays, 'min="0" max="15" step="1"') +
+      '<button class="btn btn-primary btn-block" type="submit">儲存</button></form>', function (b) {
+      onSubmit(b, function (o) { return write('saveSettings', [o], '已儲存'); });
+    });
+  }
+
+  // ========================= 帳目 =========================
+  function viewAccount(v) {
+    var rows = S.data.accounts.slice().sort(byDateDesc('date'));
+    var by = { ops: 0, loanfee: 0, other: 0 };
+    rows.forEach(function (r) { by[CAT[r.category] ? r.category : 'other'] += n(r.amount); });
+    v.innerHTML = '<div class="stat-grid">' + stat('勤洋營運資金', money(by.ops), '', '', true) +
+      stat('借款相關費用', money(by.loanfee)) + stat('其他', money(by.other)) + '</div>' +
+      filterBar('account', Sel('類別', 'cat', [['', '全部']].concat(Object.keys(CAT).map(function (k) { return [k, CAT[k]]; })), filterState('account').cat, 'data-filter="account" data-k="cat"')) +
+      '<div id="list"></div>';
+    var list = $('#list', v);
+    function draw() {
+      var fr = applyFilter(rows, 'account', { date: 'date', text: ['name', 'note', 'amount'], cat: function (r, c) { return (CAT[r.category] ? r.category : 'other') === c; } });
+      list.innerHTML = filterSummary(fr, 'amount') + pagedList('account', fr, function (r) {
+        return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name) +
+          '<span class="badge">' + esc(CAT[r.category] || '其他') + '</span>' + (r.srcType === 'stock' ? '<span class="badge">證券同步</span>' : '') + '</div>' +
+          '<div class="amount">' + money(r.amount) + '</div></div><div class="sub">' + r.date + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
+      });
+    }
+    draw();
+    bindFilters(v, 'account', draw);
+    bindMore(list, 'account', draw);
+    list.addEventListener('click', function (e) {
+      var it = e.target.closest('.list-item');
+      if (!it) return;
+      var r = S.data.accounts.filter(function (x) { return x.id === it.getAttribute('data-id'); })[0];
+      if (r) accountForm(r);
+    });
+  }
+
+  function accountForm(r) {
+    if (r && r.srcType === 'stock') {
+      openSheet('帳目紀錄', '<div class="card"><div class="kv"><span class="k">名目</span><span class="v">' + esc(r.name) + '</span></div>' +
+        '<div class="kv"><span class="k">日期</span><span class="v">' + r.date + '</span></div>' +
+        '<div class="kv"><span class="k">金額</span><span class="v">' + money(r.amount) + '</span></div></div>' +
+        '<div class="warn-box">這筆是證券「資金轉出」同步產生的，請到證券頁面的進出紀錄修改或刪除。</div>' +
+        '<button type="button" class="btn btn-secondary btn-block" id="go">前往證券頁面</button>', function (b) {
+        $('#go', b).addEventListener('click', function () {
+          var s = S.data.stocks.filter(function (x) { return x.id === r.srcId; })[0];
+          if (s) S.broker = s.broker;
+          S.stockView = 'history';
+          closeSheet();
+          switchTab('stock');
+        });
+      });
+      return;
+    }
+    openSheet(r ? '修改帳目' : '新增帳目', '<form>' +
+      F('日期', 'date', 'date', r ? r.date : today(), 'required') +
+      F('名目', 'name', 'text', r ? r.name : '', 'required placeholder="例如：土地抵押權設定代書費用"') +
+      F('金額', 'amount', 'number', r ? r.amount : '', 'required') +
+      Sel('類別', 'category', [['ops', '勤洋營運資金（撥給勤洋的錢）'], ['loanfee', '借款相關費用（代書費／帳管費等）'], ['other', '其他']], r ? r.category : 'other',
+        '', '「借款相關費用」會在分潤試算時先扣除') +
+      F('備註（選填）', 'note', 'text', r ? r.note : '') +
+      '<button class="btn btn-primary btn-block" type="submit">' + (r ? '儲存' : '新增') + '</button>' +
+      (r ? '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button>' : '') + '</form>', function (b) {
+      onSubmit(b, function (o) { return r ? write('updateAccount', [r.id, o], '已儲存') : write('addAccount', [o], '已新增'); });
+      if (r) $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除這筆帳目？', 'deleteAccount', [r.id]); });
+    });
+  }
+
+  // ========================= 證券 =========================
+  function brokerRows() { return S.data.stocks.filter(function (r) { return r.broker === S.broker; }); }
+
+  function viewStock(v) {
+    if (!brokers().length) { v.innerHTML = '<div class="empty-hint">還沒有證券帳戶，請到設定新增</div>'; return; }
+    var rows = brokerRows();
+    var s = Calc.brokerSummary(rows);
+    var bp = Calc.batchProgress(rows);
+    var open = rows.filter(function (r) { return r.kind === '股票' && r.status === '持有中'; });
+    var mv = 0, unreal = 0, unpriced = 0;
+    open.forEach(function (r) {
+      var val = Calc.valuation(r, priceOf(r.code), threshold());
+      if (val) { mv += val.marketValue - val.loan; unreal += val.unrealized; } else unpriced++;
+    });
+    var html = '<div class="chips">' + brokers().map(function (b) {
+      return '<button type="button" class="chip' + (b.id === S.broker ? ' active' : '') + '" data-b="' + esc(b.id) + '">' + esc(b.name) + '</button>';
+    }).join('') + '<button type="button" class="chip" id="broker-manage">＋ 帳戶</button></div>';
+    html += '<div class="stat-grid">' +
+      stat('目前可轉出金額', money(s.transferableCash), '', '已實現賣出收回 − 已轉出') +
+      stat('可再投資餘額', money(s.availableCash), s.availableCash < 0 ? 'warn-text' : '', '帳戶現金') +
+      stat('持股淨市值', money(mv), '', unpriced ? unpriced + ' 筆沒有股價' : '市值扣除融資') +
+      stat('未實現損益', money(unreal, true), tone(unreal), '已實現 ' + money(s.realizedPnl, true)) + '</div>';
+    if (s.availableCash < 0) html += '<div class="warn-box">⚠ 可再投資餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
+    html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">轉入資金使用進度' +
+      '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + batchHtml(bp) + '</div></details>';
+    html += '<div class="seg"><button type="button" data-view="open" class="' + (S.stockView === 'open' ? 'active' : '') + '">持有中（' + open.length + '）</button>' +
+      '<button type="button" data-view="history" class="' + (S.stockView === 'history' ? 'active' : '') + '">進出紀錄</button></div><div id="stock-list"></div>';
+    v.innerHTML = html;
+
+    $$('.chip[data-b]', v).forEach(function (c) { c.addEventListener('click', function () { S.broker = c.getAttribute('data-b'); renderView(); }); });
+    $('#broker-manage', v).addEventListener('click', brokerManage);
+    $$('[data-view]', v).forEach(function (b) { b.addEventListener('click', function () { S.stockView = b.getAttribute('data-view'); renderView(); }); });
+    var box = $('#stock-list', v);
+    if (S.stockView === 'open') drawOpen(box, open); else drawHistory(box, rows);
+    box.addEventListener('click', function (e) {
+      var it = e.target.closest('.list-item[data-id]');
+      if (!it) return;
+      var r = S.data.stocks.filter(function (x) { return x.id === it.getAttribute('data-id'); })[0];
+      if (r) stockDetail(r);
+    });
+  }
+
+  function batchHtml(data) {
+    if (!data.batches.length && !(data.overDeployed > 0)) return '<div class="empty-hint">尚無轉入資金紀錄</div>';
+    var html = '<div class="hint" style="margin-bottom:10px">每筆轉入算一批額度，買股票與融資還款依先後扣額度（先扣完較早轉入的那批）。</div>';
+    html += data.batches.map(function (b, i) {
+      var badge = b.done ? '<span class="badge closed">已買滿</span>' : (b.id === data.activeBatchId ? '<span class="badge open">扣款中</span>' : '<span class="badge">排隊中</span>');
+      return '<div class="progress-row"><div class="ptop"><div class="pname">第 ' + (i + 1) + ' 筆 · ' + b.date + badge + '</div>' +
+        '<div class="pamount">' + money(b.amount - b.remaining) + ' / ' + money(b.amount) + '</div></div>' +
+        '<div class="progress-track"><div class="progress-fill' + (b.done ? ' done' : '') + '" style="width:' + b.usedPercent + '%"></div></div>' +
+        (b.remaining > 0.0001 ? '<div class="progress-sub">還剩 ' + money(b.remaining) + ' 沒用</div>' : '') + '</div>';
+    }).join('');
+    if (data.overDeployed > 0.0001) {
+      html += '<div class="progress-row"><div class="ptop"><div class="pname">超買<span class="badge warn">需轉入補足</span></div><div class="pamount">' + money(data.overDeployed) + '</div></div>' +
+        '<div class="progress-track"><div class="progress-fill over" style="width:100%"></div></div>' +
+        '<div class="progress-sub warn-text">已經花超過轉入總額 ' + money(data.overDeployed) + '，建議從貸款帳戶轉這筆錢過來</div></div>';
+    }
+    return html;
+  }
+
+  function holdingExtra(r) {
+    var p = S.data.prices && S.data.prices[r.code];
+    var v = Calc.valuation(r, p ? p.price : null, threshold());
+    var lines = [];
+    if (!r.code) lines.push('<span class="warn-text">沒有股票代號，無法抓股價（點開可補上）</span>');
+    else if (!v) lines.push('股價：尚未取得');
+    else {
+      var chg = p.prevClose ? (p.price - p.prevClose) / p.prevClose * 100 : null;
+      lines.push('現價 <b>' + p.price + '</b>' + (chg !== null ? ' <span class="' + tone(chg) + '">' + pct(chg) + '</span>' : '') + ' · 市值 ' + money(v.marketValue) +
+        ' · 未實現 <b class="' + tone(v.unrealized) + '">' + money(v.unrealized, true) + (v.unrealizedPct !== null ? '（' + pct(v.unrealizedPct) + '）' : '') + '</b>');
+    }
+    if (r.method === '融資') {
+      if (!n(r.marginAmount)) lines.push('<span class="warn-text">尚未記錄融資金額，無法計算維持率</span>');
+      else {
+        var m = '融資 ' + money(r.marginAmount);
+        if (v && v.maintenance !== null) {
+          var low = v.maintenance < threshold();
+          m += ' · 維持率 <b class="' + (low ? 'warn-text' : '') + '">' + v.maintenance.toFixed(1) + '%</b>' + (low ? '<span class="badge warn">低於 ' + threshold() + '%</span>' : '');
+          if (low) m += '<br><span class="warn-text">建議補繳約 ' + money(Math.ceil(v.needed)) + ' 才能回到門檻</span>';
+        }
+        lines.push(m);
+      }
+      if (n(r.marginPaid)) lines.push('原始買進 ' + money(-n(r.buyAmount)) + ' ＋ 已追加還款 ' + money(r.marginPaid));
+    }
+    return '<div class="extra">' + lines.join('<br>') + '</div>';
+  }
+
+  function drawOpen(box, open) {
+    if (!open.length) { box.innerHTML = '<div class="empty-hint">目前沒有持有中的股票</div>'; return; }
+    var sorted = open.slice().sort(function (a, b) { return a.name === b.name ? (a.buyDate < b.buyDate ? -1 : 1) : a.name.localeCompare(b.name, 'zh-Hant'); });
+    box.innerHTML = sorted.map(function (r) {
+      return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name) +
+        (r.code ? ' <span class="hint">' + esc(r.code) + '</span>' : '') + '<span class="badge' + (r.method === '融資' ? ' open' : '') + '">' + esc(r.method) + '</span></div>' +
+        '<div class="amount">' + money(-n(r.buyAmount) + n(r.marginPaid)) + '</div></div>' +
+        '<div class="sub">' + r.buyDate + ' 買進 · ' + qtyText(r) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div>' + holdingExtra(r) + '</div>';
+    }).join('');
+  }
+
+  function drawHistory(box, rows) {
+    var key = 'stock-' + S.broker;
+    box.innerHTML = filterBar(key, Sel('類型', 'cat', [['', '全部'], ['closed', '已出場'], ['cash', '資金異動'], ['repay', '融資還款']], filterState(key).cat, 'data-filter="' + key + '" data-k="cat"')) + '<div id="hist"></div>';
+    var hist = $('#hist', box);
+    var all = rows.filter(function (r) { return !(r.kind === '股票' && r.status === '持有中'); }).map(function (r) {
+      var c = Object.assign({}, r);
+      c._date = r.kind === '股票' ? r.sellDate : r.buyDate;
+      return c;
+    }).sort(byDateDesc('_date'));
+    function draw() {
+      var fr = applyFilter(all, key, {
+        date: '_date', text: ['name', 'code', 'note'], cat: function (r, c) {
+          return c === 'closed' ? r.kind === '股票' : c === 'cash' ? r.kind === '資金' : r.kind === '融資還款';
+        }
+      });
+      hist.innerHTML = pagedList(key, fr, historyItem, '沒有紀錄');
+    }
+    draw();
+    bindFilters(box, key, draw);
+    bindMore(hist, key, draw);
+  }
+
+  function historyItem(r) {
+    if (r.kind === '股票') {
+      return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name) + '<span class="badge closed">已出場</span></div>' +
+        '<div class="amount ' + tone(r.pnl) + '">' + money(r.pnl, true) + '</div></div>' +
+        '<div class="sub">' + esc(r.method) + ' · ' + r.buyDate + ' → ' + r.sellDate + ' · ' + qtyText(r) + ' · 賣出 ' + money(r.sellAmount) + '</div></div>';
+    }
+    var badge = r.kind === '融資還款' ? '<span class="badge open">融資還款</span>' : '<span class="badge">資金</span>';
+    if (r.linkType === 'account') badge += '<span class="badge">已同步帳目</span>';
+    if (r.linkType === 'loan') badge += '<span class="badge">已同步放貸</span>';
+    return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name || '資金異動') + badge + '</div>' +
+      '<div class="amount ' + tone(r.buyAmount) + '">' + money(r.buyAmount, true) + '</div></div>' +
+      '<div class="sub">' + r.buyDate + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
+  }
+
+  function stockMenu() {
+    openSheet(brokerName(S.broker) + '：新增', '<div class="menu-list">' +
+      '<button type="button" class="btn" data-m="buy">📥 買進<span class="d">現股／融資</span></button>' +
+      '<button type="button" class="btn" data-m="sell">📤 賣出<span class="d">可一次賣出多筆</span></button>' +
+      '<button type="button" class="btn" data-m="cash">💵 資金轉入／轉出<span class="d">可同步到帳目或放貸</span></button>' +
+      '<button type="button" class="btn" data-m="repay">🔁 融資補繳還款<span class="d">一進一出</span></button></div>', function (b) {
+      $$('[data-m]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          ({ buy: buyForm, sell: sellForm, cash: function () { cashForm(); }, repay: repayForm })[btn.getAttribute('data-m')]();
+        });
+      });
+    });
+  }
+
+  /** 股票名稱輸入框：從股票清單建議，選到後自動帶入代號 */
+  function bindStockName(b) {
+    var nameEl = $('[name="name"]', b), codeEl = $('[name="code"]', b), dl = $('#dl-stocks', b);
+    if (!nameEl || !dl) return;
+    loadStockList().then(function (list) {
+      function update() {
+        var q = nameEl.value.trim();
+        if (!q) { dl.innerHTML = ''; return; }
+        var hits = list.filter(function (x) { return x[1].indexOf(q) >= 0 || x[0].indexOf(q) === 0; }).slice(0, 20);
+        dl.innerHTML = hits.map(function (x) { return '<option value="' + esc(x[1]) + '">' + esc(x[0]) + '</option>'; }).join('');
+        var exact = list.filter(function (x) { return x[1] === q || x[1].replace(/-KY$/, '') === q; });
+        if (exact.length === 1 && codeEl) codeEl.value = exact[0][0];
+      }
+      nameEl.addEventListener('input', update);
+      nameEl.addEventListener('change', update);
+    });
+  }
+
+  function buyForm() {
+    openSheet(brokerName(S.broker) + '：買進', '<form>' +
+      Sel('證券帳戶', 'broker', brokers().map(function (b) { return [b.id, b.name]; }), S.broker) +
+      '<div class="row2">' + F('股票名稱', 'name', 'text', '', 'required list="dl-stocks" autocomplete="off" placeholder="例如：台達電"') +
+      F('代號', 'code', 'text', '', 'inputmode="numeric" placeholder="自動帶入"') + '</div><datalist id="dl-stocks"></datalist>' +
+      '<div class="row2">' + Sel('買賣方式', 'method', [['現股', '現股'], ['融資', '融資']], '現股') + Sel('單位', 'unit', [['張', '張'], ['股', '股']], '張') + '</div>' +
+      '<div class="row2">' + F('買進日期', 'buyDate', 'date', today(), 'required') + F('張數／股數', 'qty', 'number', '', 'required min="0"') + '</div>' +
+      '<div class="row2">' + F('買進金額', 'buyAmount', 'number', '', 'required min="0"', '實際扣款金額（含手續費）') + F('買進均價', 'buyPrice', 'number', '', 'min="0"') + '</div>' +
+      '<div id="margin-wrap" hidden>' + F('融資金額（券商貸款金額）', 'marginAmount', 'number', '', 'min="0"', '用來計算維持率') + '</div>' +
+      F('其中手續費（選填，僅供統計）', 'fee', 'number', '', 'min="0"') +
+      F('備註（選填）', 'note', 'text', '') +
+      '<button class="btn btn-primary btn-block" type="submit">新增買進</button></form>', function (b) {
+      var m = $('[name="method"]', b);
+      m.addEventListener('change', function () { $('#margin-wrap', b).hidden = m.value !== '融資'; });
+      bindStockName(b);
+      onSubmit(b, function (o) { S.broker = o.broker; return write('addStockBuy', [o], '已新增買進'); });
+    });
+  }
+
+  function sellForm() {
+    var open = brokerRows().filter(function (r) { return r.kind === '股票' && r.status === '持有中'; })
+      .sort(function (a, b) { return a.name === b.name ? (a.buyDate < b.buyDate ? -1 : 1) : a.name.localeCompare(b.name, 'zh-Hant'); });
+    if (!open.length) { toast('這個帳戶沒有持有中的股票'); return; }
+    var groups = {};
+    open.forEach(function (r) { (groups[r.name] = groups[r.name] || []).push(r); });
+    var listHtml = Object.keys(groups).map(function (name) {
+      return '<div class="cb-group"><span>' + esc(name) + '</span><button type="button" data-all="' + esc(name) + '">全選這檔</button></div>' +
+        groups[name].map(function (r) {
+          return '<div class="cb-item"><input type="checkbox" name="lotIds" value="' + esc(r.id) + '" id="cb-' + esc(r.id) + '" data-name="' + esc(name) + '">' +
+            '<label for="cb-' + esc(r.id) + '">' + r.buyDate + ' · ' + qtyText(r) + ' · ' + esc(r.method) +
+            '<div class="cb-sub">成本 ' + money(-n(r.buyAmount) + n(r.marginPaid)) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div></label></div>';
+        }).join('');
+    }).join('');
+    openSheet(brokerName(S.broker) + '：賣出', '<form><div class="hint" style="margin-bottom:10px">同一檔分好幾次買進、這次一起賣掉時，把涵蓋到的都勾起來，填這次實際收到的總金額，系統會依股數比例分攤並各自算損益。</div>' +
+      '<div class="field"><label>勾選要賣出的持股</label><div class="checkbox-list">' + listHtml + '</div></div>' +
+      '<div class="progress-sub" id="sell-sum" style="margin:-4px 0 10px">尚未勾選</div>' +
+      F('賣出日期', 'sellDate', 'date', today(), 'required') +
+      F('賣出總金額', 'sellAmount', 'number', '', 'required min="0"', '這次賣出實際入帳的金額（已扣手續費、證交稅；融資已扣還款）') +
+      '<div class="row2">' + F('其中手續費（選填）', 'fee', 'number', '', 'min="0"') + F('其中證交稅（選填）', 'tax', 'number', '', 'min="0"') + '</div>' +
+      '<button class="btn btn-primary btn-block" type="submit">確認賣出</button></form>', function (b) {
+      function sum() {
+        var checked = $$('input[name="lotIds"]:checked', b).map(function (c) { return open.filter(function (r) { return r.id === c.value; })[0]; });
+        var shares = checked.reduce(function (s, r) { return s + Calc.sharesOf(r); }, 0);
+        var cost = checked.reduce(function (s, r) { return s + (-n(r.buyAmount) + n(r.marginPaid)); }, 0);
+        var amt = Number($('[name="sellAmount"]', b).value) || 0;
+        $('#sell-sum', b).innerHTML = checked.length ? '已勾選 ' + checked.length + ' 筆，共 ' + shares.toLocaleString() + ' 股，成本 ' + money(cost) +
+          (amt ? ' · 預估損益 <b class="' + tone(amt - cost) + '">' + money(amt - cost, true) + '</b>' : '') : '尚未勾選';
+      }
+      b.addEventListener('change', sum);
+      $('[name="sellAmount"]', b).addEventListener('input', sum);
+      $$('[data-all]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var boxes = $$('input[data-name="' + btn.getAttribute('data-all') + '"]', b);
+          var allOn = boxes.every(function (x) { return x.checked; });
+          boxes.forEach(function (x) { x.checked = !allOn; });
+          sum();
+        });
+      });
+      onSubmit(b, function (o) {
+        if (!o.lotIds || !o.lotIds.length) { toast('請至少勾選一筆', true); return; }
+        return write('sellStockBatch', [o], '已賣出 ' + o.lotIds.length + ' 筆');
+      });
+    });
+  }
+
+  function cashForm(r) {
+    var amt = r ? n(r.buyAmount) : 0;
+    var sync = r ? (r.linkType === 'account' || r.linkType === 'loan' ? r.linkType : 'none') : 'none';
+    openSheet(r ? '修改資金異動' : brokerName(S.broker) + '：資金轉入／轉出', '<form>' +
+      Seg('dir', [['in', '轉入（+）'], ['out', '轉出（−）']], amt < 0 ? 'out' : 'in') +
+      F('名目', 'name', 'text', r ? r.name : '', 'required placeholder="例如：放款轉提台新證券戶"') +
+      F('日期', 'date', 'date', r ? r.buyDate : today(), 'required') +
+      F('金額', 'amount', 'number', r ? Math.abs(amt) : '', 'required min="0"') +
+      '<div id="sync-wrap"' + (amt < 0 ? '' : ' hidden') + '>' +
+      Sel('同步到', 'syncTo', [['none', '不同步'], ['account', '帳目明細（撥給勤洋的營運資金）'], ['loan', '放貸明細（還款到貸款帳戶）']], sync) + '</div>' +
+      F('備註（選填）', 'note', 'text', r ? r.note : '') +
+      '<button class="btn btn-primary btn-block" type="submit">' + (r ? '儲存' : '新增') + '</button>' +
+      (r ? '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button>' : '') + '</form>', function (b) {
+      bindSeg(b, function (k, val) { $('#sync-wrap', b).hidden = val !== 'out'; });
+      onSubmit(b, function (o) {
+        var data = { broker: r ? r.broker : S.broker, name: o.name, date: o.date, note: o.note,
+          amount: (o.dir === 'out' ? -1 : 1) * Math.abs(Number(o.amount)), syncTo: o.dir === 'out' ? o.syncTo : 'none' };
+        return r ? write('updateCash', [r.id, data], '已儲存') : write('addCash', [data], '已新增');
+      });
+      if (r) $('#del', b).addEventListener('click', function () {
+        confirmDelete('確定刪除這筆資金異動？' + (sync !== 'none' ? '同步到' + (sync === 'account' ? '帳目' : '放貸') + '的那筆也會一起刪除。' : ''), 'deleteStock', [r.id]);
+      });
+    });
+  }
+
+  function repayForm() {
+    var lots = brokerRows().filter(function (r) { return r.kind === '股票' && r.status === '持有中' && r.method === '融資'; });
+    openSheet(brokerName(S.broker) + '：融資補繳還款', '<form><div class="hint" style="margin-bottom:10px">補繳後券商直接拿去還一部分融資時使用。會記一筆轉入、一筆轉出互相抵銷，不影響可轉出／可再投資餘額，但會扣「轉入資金使用進度」的額度。</div>' +
+      Sel('連結到哪一檔持股（選填）', 'stockId', [['', '不連結']].concat(lots.map(function (r) {
+        return [r.id, r.name + '・' + r.buyDate + '・' + qtyText(r) + (r.marginAmount ? '・融資 ' + money(r.marginAmount) : '')];
+      })), '', '', '連結後金額會加進該持股的「累計已追加投入成本」，賣出時算進成本（原始買進金額不變）。') +
+      F('名稱（選填）', 'name', 'text', '', 'placeholder="沒填就用持股名稱"') +
+      F('日期', 'date', 'date', today(), 'required') +
+      F('還款金額', 'amount', 'number', '', 'required min="0"') +
+      F('還款後新的融資金額（選填）', 'newMargin', 'number', '', 'min="0"', '有填就會順便更新連結持股的融資金額（問券商才知道新的貸款餘額）') +
+      F('備註（選填）', 'note', 'text', '') +
+      '<button class="btn btn-primary btn-block" type="submit">記錄融資還款</button></form>', function (b) {
+      onSubmit(b, function (o) {
+        o.broker = S.broker;
+        return write('addRepay', [o], '已記錄還款').then(function () {
+          if (o.stockId && o.newMargin) {
+            var r = S.data.stocks.filter(function (x) { return x.id === o.stockId; })[0];
+            if (r) return write('updateStock', [r.id, stockPayload(r, { marginAmount: o.newMargin })], '已更新融資金額');
+          }
+        });
+      });
+    });
+  }
+
+  function stockPayload(r, patch) {
+    var p = {
+      name: r.name, code: r.code, method: r.method, buyDate: r.buyDate, qty: r.qty, unit: r.unit,
+      buyAmount: Math.abs(n(r.buyAmount)), buyPrice: r.buyPrice, sellDate: r.sellDate, sellAmount: r.sellAmount === null ? '' : r.sellAmount,
+      sellPrice: r.sellPrice, marginAmount: r.marginAmount, marginTopup: r.marginTopup, marginPaid: r.marginPaid,
+      fee: r.fee, tax: r.tax, note: r.note
+    };
+    Object.keys(patch || {}).forEach(function (k) { p[k] = patch[k]; });
+    Object.keys(p).forEach(function (k) { if (p[k] === null) p[k] = ''; });
+    return p;
+  }
+
+  function stockDetail(r) {
+    if (r.kind === '資金') { cashForm(r); return; }
+    if (r.kind === '融資還款') {
+      var pair = S.data.stocks.filter(function (x) { return x.pairId && x.pairId === r.pairId; });
+      var link = pair.filter(function (x) { return x.linkType === 'holding'; })[0];
+      var h = link ? S.data.stocks.filter(function (x) { return x.id === link.linkId; })[0] : null;
+      openSheet('融資還款', '<div class="card">' +
+        '<div class="kv"><span class="k">名稱</span><span class="v">' + esc(r.name) + '</span></div>' +
+        '<div class="kv"><span class="k">日期</span><span class="v">' + r.buyDate + '</span></div>' +
+        '<div class="kv"><span class="k">金額</span><span class="v">' + money(Math.abs(n(r.buyAmount))) + '</span></div>' +
+        '<div class="kv"><span class="k">連結持股</span><span class="v">' + (h ? esc(h.name) + '・' + h.buyDate : '無') + '</span></div></div>' +
+        '<div class="hint" style="margin-bottom:10px">融資還款是一進一出兩筆，要修改請刪除後重新記錄。' + (h ? '刪除時會自動扣回連結持股的累計已追加投入成本。' : '') + '</div>' +
+        '<button type="button" class="btn btn-danger btn-block" id="del">刪除這次還款（兩筆）</button>', function (b) {
+        $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除這次融資還款？', 'deleteStock', [r.id]); });
+      });
+      return;
+    }
+    var isMargin = r.method === '融資';
+    var sold = r.status === '已出場';
+    openSheet(r.name + (sold ? '（已出場）' : ''), '<form>' +
+      '<div class="row2">' + F('股票名稱', 'name', 'text', r.name, 'required list="dl-stocks" autocomplete="off"') + F('代號', 'code', 'text', r.code, 'inputmode="numeric"') + '</div><datalist id="dl-stocks"></datalist>' +
+      '<div class="row2">' + Sel('買賣方式', 'method', [['現股', '現股'], ['融資', '融資']], r.method) + Sel('單位', 'unit', [['張', '張'], ['股', '股']], r.unit || '張') + '</div>' +
+      '<div class="row2">' + F('買進日期', 'buyDate', 'date', r.buyDate, 'required') + F('張數／股數', 'qty', 'number', r.qty, 'required') + '</div>' +
+      '<div class="row2">' + F('買進金額', 'buyAmount', 'number', Math.abs(n(r.buyAmount)), 'required', '實際扣款') + F('買進均價', 'buyPrice', 'number', r.buyPrice) + '</div>' +
+      '<div id="margin-wrap"' + (isMargin ? '' : ' hidden') + '>' +
+      F('融資金額', 'marginAmount', 'number', r.marginAmount, 'min="0"', '券商目前的貸款餘額；補繳後券商直接還款的話，改成還款後的新餘額') +
+      '<div class="row2">' + F('累計追繳保證金', 'marginTopup', 'number', r.marginTopup, 'min="0"', '只存保證金、貸款沒變少時用') +
+      F('累計已追加投入成本', 'marginPaid', 'number', r.marginPaid, 'min="0"', '融資還款連結時自動累加') + '</div></div>' +
+      '<div class="section-label" style="margin-top:4px">賣出（清空賣出金額＝改回持有中）</div>' +
+      '<div class="row2">' + F('賣出日期', 'sellDate', 'date', r.sellDate) + F('賣出金額', 'sellAmount', 'number', r.sellAmount, 'min="0"', '實際入帳') + '</div>' +
+      F('賣出均價', 'sellPrice', 'number', r.sellPrice) +
+      '<div class="row2">' + F('手續費（參考）', 'fee', 'number', r.fee, 'min="0"') + F('證交稅（參考）', 'tax', 'number', r.tax, 'min="0"') + '</div>' +
+      F('備註', 'note', 'text', r.note) +
+      (sold ? '<div class="hint" style="margin-bottom:10px">損益 = 賣出金額 − 買進金額 − 累計已追加投入成本，儲存時自動重算（目前 ' + money(r.pnl, true) + '）。</div>' : '') +
+      '<button class="btn btn-primary btn-block" type="submit">儲存</button>' +
+      '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button></form>', function (b) {
+      var m = $('[name="method"]', b);
+      m.addEventListener('change', function () { $('#margin-wrap', b).hidden = m.value !== '融資'; });
+      bindStockName(b);
+      onSubmit(b, function (o) {
+        if (o.sellAmount && !o.sellDate) { toast('有賣出金額時請填賣出日期', true); return; }
+        return write('updateStock', [r.id, o], '已儲存');
+      });
+      $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除「' + r.name + '」這筆紀錄？', 'deleteStock', [r.id]); });
+    });
+  }
+
+  function brokerManage() {
+    openSheet('證券帳戶', '<div class="card">' + brokers().map(function (b) {
+      return '<div class="kv"><span class="k">' + esc(b.name) + '</span><span class="v"><button type="button" class="btn btn-outline btn-sm" data-ren="' + esc(b.id) + '">改名</button> ' +
+        '<button type="button" class="btn btn-danger btn-sm" data-del="' + esc(b.id) + '">刪除</button></span></div>';
+    }).join('') + '</div><form>' + F('新增證券帳戶', 'name', 'text', '', 'required placeholder="例如：元大證券"') +
+      '<button class="btn btn-primary btn-block" type="submit">新增</button></form>', function (b) {
+      onSubmit(b, function (o) { return write('addBroker', [o], '已新增帳戶'); });
+      $$('[data-ren]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-ren');
+          var name = window.prompt('新的名稱', brokerName(id));
+          if (name) write('renameBroker', [id, { name: name }], '已改名');
+        });
+      });
+      $$('[data-del]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-del');
+          if (window.confirm('確定刪除「' + brokerName(id) + '」？（帳戶裡還有紀錄時無法刪除）')) write('deleteBroker', [id], '已刪除帳戶');
+        });
+      });
+    });
+  }
+
+  // ========================= 報表 =========================
+  function barChart(points, opts) {
+    var W = 340, H = 170, padL = 46, padR = 6, padT = 10, padB = 24;
+    var vals = points.map(function (p) { return p.value; });
+    var max = Math.max(0, Math.max.apply(null, vals)), min = Math.min(0, Math.min.apply(null, vals));
+    if (max === min) max = min + 1;
+    var span = niceStep((max - min) / 3);
+    max = Math.ceil(max / span) * span; min = Math.floor(min / span) * span;
+    var y = function (v) { return padT + (max - v) / (max - min) * (H - padT - padB); };
+    var bw = (W - padL - padR) / points.length;
+    var barW = Math.max(3, Math.min(28, bw - 4));
+    var svg = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(opts.title) + '">';
+    for (var t = min; t <= max + 1e-9; t += span) {
+      svg += '<line class="' + (Math.abs(t) < 1e-9 ? 'zero' : 'grid') + '" x1="' + padL + '" x2="' + (W - padR) + '" y1="' + y(t) + '" y2="' + y(t) + '"/>' +
+        '<text class="axis" x="' + (padL - 6) + '" y="' + (y(t) + 4) + '" text-anchor="end">' + shortMoney(t) + '</text>';
+    }
+    var labelEvery = Math.ceil(points.length / 6);
+    points.forEach(function (p, i) {
+      var x = padL + i * bw + (bw - barW) / 2;
+      var top = y(Math.max(0, p.value)), bot = y(Math.min(0, p.value));
+      var h = Math.max(p.value === 0 ? 0 : 1.5, bot - top);
+      var color = opts.polarity ? (p.value >= 0 ? 'var(--red)' : 'var(--green)') : 'var(--primary-light)';
+      var r = Math.min(4, barW / 2, h);
+      // 只有遠離基準線的一端是圓角
+      var path = p.value >= 0
+        ? 'M' + x + ',' + (top + h) + 'V' + (top + r) + 'Q' + x + ',' + top + ' ' + (x + r) + ',' + top + 'H' + (x + barW - r) + 'Q' + (x + barW) + ',' + top + ' ' + (x + barW) + ',' + (top + r) + 'V' + (top + h) + 'Z'
+        : 'M' + x + ',' + top + 'V' + (top + h - r) + 'Q' + x + ',' + (top + h) + ' ' + (x + r) + ',' + (top + h) + 'H' + (x + barW - r) + 'Q' + (x + barW) + ',' + (top + h) + ' ' + (x + barW) + ',' + (top + h - r) + 'V' + top + 'Z';
+      svg += '<path class="bar" d="' + path + '" fill="' + color + '"/>';
+      svg += '<rect class="hit" data-i="' + i + '" x="' + (padL + i * bw) + '" y="' + padT + '" width="' + bw + '" height="' + (H - padT - padB) + '"><title>' + esc(p.label + '：' + money(p.value, opts.polarity)) + '</title></rect>';
+      if (i % labelEvery === 0) svg += '<text class="axis" x="' + (padL + i * bw + bw / 2) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(p.short) + '</text>';
+    });
+    return svg + '</svg>';
+  }
+  function niceStep(x) {
+    var p = Math.pow(10, Math.floor(Math.log10(Math.max(x, 1))));
+    var f = x / p;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+  }
+  function shortMoney(v) {
+    var a = Math.abs(v);
+    var s = a >= 1e8 ? (a / 1e8).toFixed(a % 1e8 ? 1 : 0) + '億' : a >= 1e4 ? (a / 1e4).toFixed(a % 1e4 ? 1 : 0) + '萬' : String(Math.round(a));
+    return (v < 0 ? '-' : '') + s;
+  }
+
+  function viewReport(v) {
+    var months = Calc.monthly(S.data);
+    var years = [];
+    months.forEach(function (m) { var y = m.month.substring(0, 4); if (years.indexOf(y) < 0) years.push(y); });
+    if (!S.reportYear || (S.reportYear !== 'all' && years.indexOf(S.reportYear) < 0)) S.reportYear = years[years.length - 1] || 'all';
+    var sel = S.reportYear === 'all' ? months : months.filter(function (m) { return m.month.indexOf(S.reportYear) === 0; });
+    // 選定年份補滿 12 個月，沒有資料的月份顯示 0
+    if (S.reportYear !== 'all') {
+      var full = [];
+      for (var i = 1; i <= 12; i++) {
+        var k = S.reportYear + '-' + ('0' + i).slice(-2);
+        full.push(sel.filter(function (m) { return m.month === k; })[0] || { month: k, realizedPnl: 0, interest: 0, loanFee: 0, expense: 0, buy: 0, sell: 0, cashIn: 0, cashOut: 0, fee: 0, tax: 0, net: 0 });
+      }
+      sel = full;
+    }
+    function tot(f) { return sel.reduce(function (s, m) { return s + n(m[f]); }, 0); }
+    var html = '<div class="chips">' + years.map(function (y) {
+      return '<button type="button" class="chip' + (S.reportYear === y ? ' active' : '') + '" data-y="' + y + '">' + y + '</button>';
+    }).join('') + '<button type="button" class="chip' + (S.reportYear === 'all' ? ' active' : '') + '" data-y="all">全部</button></div>';
+    if (!months.length) { v.innerHTML = html + '<div class="empty-hint">還沒有資料</div>'; return; }
+    html += '<div class="stat-grid">' + stat('已實現損益', money(tot('realizedPnl'), true), tone(tot('realizedPnl'))) +
+      stat('淨利（扣利息與借款費用）', money(tot('net'), true), tone(tot('net'))) +
+      stat('利息支出', money(tot('interest'))) + stat('借款相關費用', money(tot('loanFee'))) +
+      stat('買進金額', money(tot('buy'))) + stat('賣出金額', money(tot('sell'))) +
+      stat('資金轉入證券戶', money(tot('cashIn'))) + stat('資金轉出證券戶', money(tot('cashOut'))) + '</div>';
+    var charts = [
+      ['realizedPnl', '每月已實現損益', true],
+      ['net', '每月淨利（已實現 − 利息 − 借款費用）', true],
+      ['interest', '每月利息支出', false]
+    ];
+    html += '<div class="seg small"><button type="button" data-t="chart" class="' + (S.reportTable ? '' : 'active') + '">圖表</button><button type="button" data-t="table" class="' + (S.reportTable ? 'active' : '') + '">表格</button></div>';
+    if (S.reportTable) {
+      html += '<div class="card table-wrap"><table class="data"><thead><tr><th>月份</th><th>已實現</th><th>利息</th><th>借款費用</th><th>淨利</th><th>買進</th><th>賣出</th></tr></thead><tbody>' +
+        sel.map(function (m) {
+          return '<tr><td>' + m.month + '</td><td class="' + tone(m.realizedPnl) + '">' + money(m.realizedPnl, true) + '</td><td>' + money(m.interest) + '</td><td>' + money(m.loanFee) +
+            '</td><td class="' + tone(m.net) + '">' + money(m.net, true) + '</td><td>' + money(m.buy) + '</td><td>' + money(m.sell) + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    } else {
+      html += charts.map(function (c, ci) {
+        return '<div class="card"><div class="card-title">' + c[1] + '</div>' +
+          barChart(sel.map(function (m) { return { label: m.month, short: S.reportYear === 'all' ? m.month.substring(2).replace('-', '/') : String(Number(m.month.substring(5))) + '月', value: n(m[c[0]]) }; }), { title: c[1], polarity: c[2] }) +
+          '<div class="chart-readout" data-readout="' + ci + '">點長條看數字</div></div>';
+      }).join('');
+    }
+    v.innerHTML = html;
+    $$('[data-y]', v).forEach(function (b) { b.addEventListener('click', function () { S.reportYear = b.getAttribute('data-y'); renderView(); }); });
+    $$('[data-t]', v).forEach(function (b) { b.addEventListener('click', function () { S.reportTable = b.getAttribute('data-t') === 'table'; renderView(); }); });
+    $$('.card', v).forEach(function (card) {
+      var svg = $('svg', card), out = $('[data-readout]', card);
+      if (!svg) return;
+      var ci = Number(out.getAttribute('data-readout'));
+      function show(e) {
+        var t = e.target.closest('[data-i]');
+        if (!t) return;
+        var m = sel[Number(t.getAttribute('data-i'))];
+        var val = n(m[charts[ci][0]]);
+        out.innerHTML = m.month + '：<b class="' + (charts[ci][2] ? tone(val) : '') + '">' + money(val, charts[ci][2]) + '</b>';
+      }
+      svg.addEventListener('pointermove', show);
+      svg.addEventListener('click', show);
+    });
+  }
+
+  // ========================= 設定 =========================
+  function openSettings() {
+    if (!S.data) { renderSetupSheet(); return; }
+    var s = settings();
+    var issues = Calc.healthCheck(S.data);
+    var errs = issues.filter(function (i) { return i.level === 'error'; }).length;
+    openSheet('設定', '<div class="menu-list">' +
+      '<button type="button" class="btn" data-s="alerts">🔔 提醒通知<span class="d">' + (s.alertsEnabled ? '開啟' : '關閉') + '・門檻 ' + threshold() + '%</span></button>' +
+      '<button type="button" class="btn" data-s="loan">🏦 放款條件<span class="d">' + (n(s.loanRate) ? s.loanRate + '%・每月 ' + s.loanPayDay + ' 號' : '尚未設定') + '</span></button>' +
+      '<button type="button" class="btn" data-s="brokers">📈 證券帳戶<span class="d">' + brokers().length + ' 個</span></button>' +
+      '<button type="button" class="btn" data-s="trash">🗑 回收桶<span class="d">' + S.data.trash.length + ' 組</span></button>' +
+      '<button type="button" class="btn" data-s="health">🩺 資料健康檢查<span class="d">' + (errs ? errs + ' 個問題' : issues.length ? issues.length + ' 個提醒' : '正常') + '</span></button>' +
+      '<button type="button" class="btn" data-s="conn">🔑 連線設定<span class="d">API 網址與金鑰</span></button></div>' +
+      '<div class="hint" style="text-align:center;margin-top:6px">伺服器時間 ' + esc(S.data.serverTime || '') + '</div>', function (b) {
+      $$('[data-s]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          ({ alerts: alertsForm, loan: loanTermsForm, brokers: brokerManage, trash: trashView, health: healthView, conn: renderSetupSheet })[btn.getAttribute('data-s')]();
+        });
+      });
+    });
+  }
+
+  function alertsForm() {
+    var s = settings();
+    openSheet('提醒通知', '<form>' +
+      Sel('Email 提醒', 'alertsEnabled', [['1', '開啟'], ['', '關閉']], s.alertsEnabled ? '1' : '') +
+      F('寄到哪個 Email', 'alertEmail', 'email', s.alertEmail, 'placeholder="' + esc(S.data.alertEmailDefault || '') + '"', '留空就寄到部署 Apps Script 的 Google 帳號') +
+      F('融資維持率門檻（%）', 'maintThreshold', 'number', threshold(), 'min="100" max="300" step="1"', '平日盤中每 30 分鐘檢查一次，低於門檻寄信（同一筆一天最多一封）') +
+      F('繳息日前幾天提醒', 'interestRemindDays', 'number', s.interestRemindDays, 'min="0" max="15" step="1"') +
+      '<button class="btn btn-primary btn-block" type="submit">儲存</button>' +
+      '<button type="button" class="btn btn-secondary btn-block" id="test" style="margin-top:8px">寄一封測試信</button></form>', function (b) {
+      onSubmit(b, function (o) { o.alertsEnabled = !!o.alertsEnabled; return write('saveSettings', [o], '已儲存'); });
+      $('#test', b).addEventListener('click', function () {
+        write('testEmail', [], '').then(function (to) { toast('已寄出測試信到 ' + to); });
+      });
+    });
+  }
+
+  function trashView() {
+    var t = S.data.trash;
+    openSheet('回收桶', (t.length ? '<div class="hint" style="margin-bottom:10px">刪除的紀錄會保留 30 天，連動的紀錄會一起復原。</div>' + t.map(function (g) {
+      return '<div class="list-item" style="cursor:default"><div class="row"><div class="main">' + esc(g.summary) + '</div></div>' +
+        '<div class="sub">' + esc(g.deletedAt) + ' 刪除 · ' + g.count + ' 筆</div>' +
+        '<div class="btn-row"><button type="button" class="btn btn-secondary btn-sm" data-restore="' + esc(g.id) + '">復原</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" data-purge="' + esc(g.id) + '">永久刪除</button></div></div>';
+    }).join('') + '<button type="button" class="btn btn-danger btn-block" id="purge-all">清空回收桶</button>' : '<div class="empty-hint">回收桶是空的</div>'), function (b) {
+      $$('[data-restore]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () { write('restoreTrash', [btn.getAttribute('data-restore')], '已復原').then(trashView); });
+      });
+      $$('[data-purge]', b).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (window.confirm('永久刪除後無法復原，確定？')) write('purgeTrash', [btn.getAttribute('data-purge')], '已永久刪除').then(trashView);
+        });
+      });
+      var all = $('#purge-all', b);
+      if (all) all.addEventListener('click', function () {
+        if (window.confirm('清空回收桶後全部無法復原，確定？')) write('purgeTrash', [''], '已清空').then(trashView);
+      });
+    });
+  }
+
+  function healthView() {
+    var issues = Calc.healthCheck(S.data);
+    openSheet('資料健康檢查', '<div class="hint" style="margin-bottom:10px">檢查各分頁之間的連動有沒有對不起來（通常是直接在 Google Sheet 上手動改動或刪除造成的）。只檢查，不會修改資料。</div>' +
+      (issues.length ? issues.map(function (i) {
+        return '<div class="' + (i.level === 'error' ? 'danger-box' : 'warn-box') + '"><b>' + esc(i.sheet) + '</b> · ' + esc(i.id) + '<br>' + esc(i.detail) + '</div>';
+      }).join('') : '<div class="card" style="text-align:center">✅ 沒有發現問題</div>'));
+  }
+
+  function renderSetupSheet() {
+    openSheet('連線設定', '<form>' + F('API 網址', 'url', 'url', S.cfg.url, 'required') +
+      F('存取金鑰', 'token', 'password', '', 'autocomplete="off" placeholder="不改就留空"') +
+      '<button class="btn btn-primary btn-block" type="submit">儲存並重新連線</button>' +
+      '<button type="button" class="btn btn-danger btn-block" id="logout" style="margin-top:8px">清除這支手機上的設定與資料</button></form>', function (b) {
+      onSubmit(b, function (o) {
+        S.cfg.url = o.url;
+        if (o.token) S.cfg.token = o.token;
+        localStorage.setItem(LS.url, S.cfg.url);
+        localStorage.setItem(LS.token, S.cfg.token);
+        closeSheet();
+        return refresh(true);
+      });
+      $('#logout', b).addEventListener('click', function () {
+        if (!window.confirm('會清除這支手機上的 API 網址、金鑰與快取資料（Google Sheet 上的資料不受影響），確定？')) return;
+        [LS.url, LS.token, LS.cache, LS.stocks, 'qy_tab'].forEach(function (k) { localStorage.removeItem(k); });
+        location.reload();
+      });
+    });
+  }
+
+  // ========================= 啟動 =========================
+  function boot() {
+    try {
+      var c = JSON.parse(localStorage.getItem(LS.cache) || 'null');
+      if (c && c.data && S.cfg.token) { setData(c.data); S.syncedAt = new Date(c.at); }
+    } catch (e) { /* 快取壞掉就重抓 */ }
+    render();
+    if (S.cfg.url && S.cfg.token) refresh(!S.data);
+    // 從背景回到前景時，超過 5 分鐘就自動重新同步
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && S.cfg.token && (!S.syncedAt || Date.now() - S.syncedAt > 5 * 60 * 1000)) refresh(false);
+    });
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost') && !window.__mockApi) {
+      navigator.serviceWorker.register('sw.js').catch(function () { /* 不支援就算了 */ });
+    }
+  }
+  boot();
+})();
