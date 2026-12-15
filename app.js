@@ -788,10 +788,10 @@
     }
     var badge = r.kind === '融資還款' ? '<span class="badge open">融資還款</span>' : '<span class="badge">資金</span>';
     if (r.linkType === 'account') badge += '<span class="badge">已同步帳目</span>';
-    if (r.linkType === 'loan') badge += '<span class="badge">已同步放貸</span>';
+    if (r.linkType === 'loan') badge += '<span class="badge">' + (n(r.buyAmount) > 0 ? '來自放貸' : '已同步放貸') + '</span>';
     return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name || '資金異動') + badge + '</div>' +
       '<div class="amount ' + tone(r.buyAmount) + '">' + money(r.buyAmount, true) + '</div></div>' +
-      '<div class="sub">' + r.buyDate + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
+      '<div class="sub">' + r.buyDate + (r.kind === '資金' && n(r.fee) ? ' · 匯費 ' + money(r.fee) : '') + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
   }
 
   function stockMenu() {
@@ -898,16 +898,30 @@
       Seg('dir', [['in', '轉入（+）'], ['out', '轉出（−）']], amt < 0 ? 'out' : 'in') +
       F('名目', 'name', 'text', r ? r.name : '', 'required placeholder="例如：放款轉提台新證券戶"') +
       F('日期', 'date', 'date', r ? r.buyDate : today(), 'required') +
-      F('金額', 'amount', 'number', r ? Math.abs(amt) : '', 'required min="0"') +
-      '<div id="sync-wrap"' + (amt < 0 ? '' : ' hidden') + '>' +
-      Sel('同步到', 'syncTo', [['none', '不同步'], ['account', '帳目明細（撥給勤洋的營運資金）'], ['loan', '放貸明細（還款到貸款帳戶）']], sync) + '</div>' +
+      F('金額', 'amount', 'number', r ? Math.abs(amt) : '', 'required min="0"', '證券戶實際收到／轉出的金額') +
+      '<div class="field"><label for="f-syncTo">同步</label><select id="f-syncTo" name="syncTo"></select></div>' +
+      '<div id="fee-wrap" hidden>' + F('匯款手續費（選填）', 'fee', 'number', r && n(r.fee) ? r.fee : '', 'min="0"',
+        '不計入證券戶，只會多扣放貸帳戶的餘額') + '</div>' +
       F('備註（選填）', 'note', 'text', r ? r.note : '') +
       '<button class="btn btn-primary btn-block" type="submit">' + (r ? '儲存' : '新增') + '</button>' +
       (r ? '<button type="button" class="btn btn-danger btn-block" id="del" style="margin-top:8px">刪除</button>' : '') + '</form>', function (b) {
-      bindSeg(b, function (k, val) { $('#sync-wrap', b).hidden = val !== 'out'; });
+      var syncSel = $('[name="syncTo"]', b);
+      // 轉入只能選「從放貸帳戶轉入」；轉出可同步到帳目或放貸
+      function syncOptions(dir, value) {
+        var opts = dir === 'out'
+          ? [['none', '不同步'], ['account', '帳目明細（撥給勤洋的營運資金）'], ['loan', '放貸明細（還款到放貸帳戶）']]
+          : [['none', '不同步'], ['loan', '從放貸帳戶轉入（放貸明細記一筆出帳）']];
+        syncSel.innerHTML = opts.map(function (o) { return '<option value="' + o[0] + '">' + esc(o[1]) + '</option>'; }).join('');
+        syncSel.value = opts.some(function (o) { return o[0] === value; }) ? value : 'none';
+        $('#fee-wrap', b).hidden = syncSel.value !== 'loan';
+      }
+      syncOptions(amt < 0 ? 'out' : 'in', sync);
+      syncSel.addEventListener('change', function () { $('#fee-wrap', b).hidden = syncSel.value !== 'loan'; });
+      bindSeg(b, function (k, val) { syncOptions(val, syncSel.value); });
       onSubmit(b, function (o) {
         var data = { broker: r ? r.broker : S.broker, name: o.name, date: o.date, note: o.note,
-          amount: (o.dir === 'out' ? -1 : 1) * Math.abs(Number(o.amount)), syncTo: o.dir === 'out' ? o.syncTo : 'none' };
+          amount: (o.dir === 'out' ? -1 : 1) * Math.abs(Number(o.amount)), syncTo: o.syncTo,
+          fee: o.syncTo === 'loan' ? o.fee : '' };
         return r ? write('updateCash', [r.id, data], '已儲存') : write('addCash', [data], '已新增');
       });
       if (r) $('#del', b).addEventListener('click', function () {

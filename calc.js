@@ -153,8 +153,9 @@ var Calc = (function () {
       totalUnrealized: sum(brokers, function (b) { return b.unrealized; }),
       totalNetMarketValue: sum(brokers, function (b) { return b.netMarketValue; }),
       totalCash: sum(brokers, function (b) { return b.availableCash; }),
-      totalFee: sum(data.stocks, function (r) { return r.fee; }),
-      totalTax: sum(data.stocks, function (r) { return r.tax; })
+      // 交易成本只算股票買賣；資金異動的「手續費」是匯款手續費，只影響放貸帳戶
+      totalFee: sum(data.stocks, function (r) { return r.kind === '股票' ? r.fee : 0; }),
+      totalTax: sum(data.stocks, function (r) { return r.kind === '股票' ? r.tax : 0; })
     };
   }
 
@@ -256,7 +257,7 @@ var Calc = (function () {
         var a = num(r.buyAmount);
         if (a > 0) get(monthKey(r.buyDate)).cashIn += a; else get(monthKey(r.buyDate)).cashOut += -a;
       }
-      if (r.buyDate && (num(r.fee) || num(r.tax))) {
+      if (r.kind === '股票' && r.buyDate && (num(r.fee) || num(r.tax))) {
         var y = get(monthKey(r.sellDate || r.buyDate));
         y.fee += num(r.fee); y.tax += num(r.tax);
       }
