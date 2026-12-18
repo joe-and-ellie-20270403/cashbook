@@ -448,7 +448,11 @@
       .filter(a=>a.book.loans.length && (a.book.ratio===null || a.book.ratio<threshold()));
   }
   function lotLabel(r) {
-    return r.name+' '+tradeDay(r.buyDate)+' · '+qtyText(r)+(r.method==='融資'?' · 借款 '+money(r.marginAmount):'')+' · #'+String(r.id).slice(-6);
+    const price=Number(r.buyPrice);
+    const label=Number.isFinite(price) && price>0
+      ? '買進均價 '+price.toLocaleString('zh-TW',{maximumFractionDigits:6})+' 元'
+      : '買進均價未填';
+    return r.name+' '+tradeDay(r.buyDate)+' · '+qtyText(r)+(r.method==='融資'?' · 借款 '+money(r.marginAmount):'')+' · '+label;
   }
   function marginCard(t) {
     const ratio=t.ratio===null ? (t.loans.length?'待核對':'無融資') : t.ratio.toFixed(2)+'%';
