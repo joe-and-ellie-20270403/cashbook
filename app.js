@@ -36,8 +36,7 @@
   function pct(v) { return (v > 0 ? '+' : '') + v.toFixed(1) + '%'; }
   function tone(v) { return v > 0 ? 'pos' : v < 0 ? 'neg' : ''; }
   function localToday() {
-    var d = new Date();
-    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    return taipei(new Date());
   }
   function today() { return localToday(); }
   function settings() { return (S.data && S.data.settings) || {}; }
@@ -374,15 +373,143 @@
       (sub ? '<div class="sub">' + sub + '</div>' : '') + '</div>';
   }
 
-  function marginAlerts() {
-    var out = [];
-    S.data.stocks.forEach(function (r) {
-      if (r.kind !== '股票' || r.status !== '持有中' || r.method !== '融資') return;
-      var v = Calc.valuation(r, priceOf(r.code), threshold());
-      if (v && v.maintenance !== null && v.maintenance < threshold()) out.push({ r: r, v: v });
-    });
-    return out;
+  // Store returns calendar days in the spreadsheet's time zone.
+  function tradeDay(day) {
+    if (/^\d{4}-\d\d-\d\dT.*(Z|[+-]\d\d:\d\d)$/.test(day)) {
+      const d=new Date(day);
+      return Number.isFinite(d.getTime()) ? taipei(d) : '日期待核對';
+    }
+    return day ? (validDay(day) ? day : '日期待核對') : '';
   }
+  function taipei(d) {
+    return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Taipei'}).format(d);
+  }
+  function validDay(day) {
+    if (typeof day!=='string' || !/^\d{4}-\d\d-\d\d$/.test(day)) return false;
+    const d=new Date(day+'T00:00:00Z');
+    return Number.isFinite(d.getTime()) && d.toISOString().slice(0,10)===day;
+  }
+  function linkedLoan(r) {
+    return S.data.stocks.some(c=>c.broker===r.broker && c.method==='現股' &&
+      decodeLinks(c).links.some(x=>x.id===String(r.id)));
+  }
+  function saleBlocked(r) {
+    return r.method==='現股' && (r.pledges===undefined || locked(r)>0 || decodeLinks(r).broken);
+  }
+  function decodeLinks(r) {
+    try {
+      const links = JSON.parse(r.pledges || '[]');
+      if (!Array.isArray(links) || links.some(x => !x || typeof x.id !== 'string' ||
+        !Number.isSafeInteger(x.qty) || x.qty <= 0 || !x.id.trim() || !validDay(x.day))) throw Error();
+      return {links};
+    } catch (_) { return { links:[], broken:true }; }
+  }
+  function locked(r) { return decodeLinks(r).links.reduce((s,x)=>s+x.qty,0); }
+  function marginBook(id) {
+    const rows = S.data.stocks.filter(r=>r.broker===id && r.kind==='股票' && r.status==='持有中');
+    const cash = rows.filter(r=>r.method==='現股');
+    const loans = rows.filter(r=>r.method==='融資');
+    const items = [], issues = new Set(), extra = new Map();
+    let debt=0, base=0, deposit=0, pledged=0;
+    if (rows.some(r=>r.pledges===undefined)) issues.add('請先同步新版抵繳資料');
+    const ids=new Set();
+    for (const r of rows) {
+      if (!r.id || ids.has(String(r.id))) issues.add('交易 ID 缺漏或重複');
+      ids.add(String(r.id));
+    }
+    loans.forEach(r=>{
+      if (!Number.isSafeInteger(Calc.sharesOf(r)) || !Number.isFinite(Number(r.marginTopup ?? 0)) ||
+          n(r.marginTopup)<0) issues.add(r.name+' 股數或保證金異常');
+      if (!(n(r.marginAmount)>0) || !(Calc.sharesOf(r)>0)) issues.add(r.name+' 缺融資餘額或股數');
+      if (!(priceOf(r.code)>0)) issues.add(r.name+' 缺股價');
+      debt+=n(r.marginAmount);
+      base+=Calc.sharesOf(r)*n(priceOf(r.code));
+      deposit+=n(r.marginTopup);
+    });
+    cash.forEach(r=>{
+      const info=decodeLinks(r);
+      if (info.broken || (info.links.length && !Number.isSafeInteger(Calc.sharesOf(r))) || locked(r)>Calc.sharesOf(r)) issues.add(r.name+' 抵繳紀錄異常，請核對抵繳明細');
+      info.links.forEach((x,i)=>{
+        const loan=loans.find(t=>String(t.id)===x.id);
+        if (x.day>today() || x.day<tradeDay(r.buyDate) || (loan && x.day<tradeDay(loan.buyDate))) issues.add(r.name+' 抵繳日期異常');
+        const value=priceOf(r.code)>0 ? priceOf(r.code)*x.qty : null;
+        items.push({r,x,i,loan,value});
+        if (!loan) return; // pending release: still locked, no longer counted
+        if (value===null) issues.add(r.name+' 缺擔保品股價');
+        pledged+=value||0;
+        extra.set(loan,(extra.get(loan)||0)+(value||0));
+      });
+    });
+    const ratio=debt>0 && Number.isFinite(debt+base+deposit+pledged) && !issues.size ? 100*(base+deposit+pledged)/debt : null;
+    return {cash,loans,items,debt,base,deposit,pledged,extra,ratio,issue:Array.from(issues).join('、')};
+  }
+  function marginAlerts() {
+    return brokers().map(b=>({name:b.name,book:marginBook(b.id)}))
+      .filter(a=>a.book.loans.length && (a.book.ratio===null || a.book.ratio<threshold()));
+  }
+  function lotLabel(r) {
+    return r.name+' '+tradeDay(r.buyDate)+' · '+qtyText(r)+(r.method==='融資'?' · 借款 '+money(r.marginAmount):'')+' · #'+String(r.id).slice(-6);
+  }
+  function marginCard(t) {
+    const ratio=t.ratio===null ? (t.loans.length?'待核對':'無融資') : t.ratio.toFixed(2)+'%';
+    return '<div class="card"><div class="card-title">整戶維持率（估算）<span class="'+
+      (t.ratio!==null && t.ratio<threshold()?'warn-text':'')+'">'+ratio+'</span></div>'+
+      (t.issue?'<div class="warn-text">'+esc(t.issue)+'</div>':
+      '<div class="sub">融資市值 '+money(t.base)+' ＋ 保證金 '+money(t.deposit)+' ＋ 現股抵繳 '+money(t.pledged)+
+      '<br>融資餘額 '+money(t.debt)+(t.ratio!==null?' · 未含現股 '+((t.base+t.deposit)*100/t.debt).toFixed(2)+'%':'')+'</div>')+
+      '<div class="hint">依最近股價估算，實際認列與追繳以券商為準。</div>'+
+      '<button class="btn btn-block" id="pledges">擔保品管理（'+t.items.length+'）</button>'+
+      '</div>';
+  }
+  function manageLinks() {
+    if (brokerRows().some(r=>r.kind==='股票' && r.pledges===undefined)) return toast('請先同步新版資料',true);
+    const snapshot=S.data, id=S.broker, t=marginBook(id);
+    const free=r=>Calc.sharesOf(r)-locked(r);
+    const sources=t.cash.filter(r=>r.id && free(r)>0 && !decodeLinks(r).broken);
+    const targets=t.loans.filter(r=>r.id && n(r.marginAmount)>0);
+    const list=t.items.map(({r,x,loan,value},i)=>
+      '<div class="card"><b>'+esc(lotLabel(r))+'</b><br>'+x.day+' 抵繳 '+x.qty+' 股 · '+(value===null?'缺股價':money(value))+
+      '<div>→ '+(loan?esc(lotLabel(loan)):'融資已結清或找不到，待確認退回')+'</div>'+
+      '<button class="chip" data-release="'+i+'">登記解除</button></div>').join('');
+    const form=sources.length && targets.length ? '<form>'+
+      Sel('現股批次','source',sources.map((r,i)=>[i,lotLabel(r)+' · 可登記 '+free(r)+' 股']),0)+
+      Sel('對應融資','target',targets.map((r,i)=>[i,lotLabel(r)]),0)+
+      F('抵繳股數（股）','qty','number','','required min="1" step="1"')+
+      F('抵繳日期','day','date',today(),'required max="'+today()+'"')+
+      '<div class="hint" id="preview"></div><button class="btn btn-primary btn-block" type="submit">登記已抵繳現股</button></form>':
+      '<div class="hint">沒有可用現股或未結清融資。</div>';
+    openSheet(brokerName(id)+' · 擔保品管理','<p class="hint">只記錄券商已確認的抵繳與退回。資料同步至證券表的「抵繳明細」。股數不另計入資產。</p>'+list+form,b=>{
+      async function save(r,op) {
+        if (S.data!==snapshot || S.broker!==id || S.offline || S.loading) return toast('請同步後重新開啟',true);
+        await write('setPledges',[r.id,r.pledges||'',op]);
+        const after=S.data.stocks.find(z=>z.id===r.id && z.broker===id);
+        if (!after || after.pledges===r.pledges) return toast('抵繳明細未更新，請核對試算表',true);
+        toast('擔保紀錄已更新');
+      }
+      $$('[data-release]',b).forEach(btn=>btn.onclick=async()=>{
+        const {r,i,x}=t.items[btn.dataset.release];
+        if (!window.confirm('確認券商已退回 '+r.name+' '+x.qty+' 股？')) return;
+        btn.disabled=true;
+        try {await save(r,{release:i});}
+        catch(e){toast(e.message,true);} finally {btn.disabled=false;}
+      });
+      const f=$('form',b);
+      if (!f) return;
+      f.oninput=()=>{
+        const r=sources[f.elements.source.value], q=f.elements.qty, price=priceOf(r.code);
+        q.max=free(r);
+        f.elements.day.min=[tradeDay(r.buyDate),tradeDay(targets[f.elements.target.value].buyDate)].sort()[1];
+        $('#preview',b).textContent='可登記 '+free(r)+' 股'+(price>0?' · 抵繳市值 '+money(price*n(q.value)):' · 缺股價');
+      };
+      f.oninput();
+      onSubmit(b,o=>{
+        const r=sources[o.source], target=targets[o.target], qty=Number(o.qty);
+        if (!Number.isSafeInteger(qty)||qty<1||qty>free(r)||!validDay(o.day)||o.day<f.elements.day.min||o.day>today()) return toast('請確認股數及日期',true);
+        return save(r,{id:String(target.id),qty,day:o.day}).catch(e=>toast(e.message,true));
+      });
+    });
+  }
+
 
   function latestPriceTime() {
     var t = '';
@@ -399,9 +526,8 @@
     var html = '';
 
     if (alerts.length) {
-      html += '<div class="danger-box"><b>⚠ 融資維持率低於 ' + threshold() + '%</b><br>' + alerts.map(function (a) {
-        return esc(brokerName(a.r.broker)) + ' ' + esc(a.r.name) + '（' + a.r.buyDate + '）維持率 ' + a.v.maintenance.toFixed(1) + '%，建議補繳約 ' + money(Math.ceil(a.v.needed));
-      }).join('<br>') + '</div>';
+      html += '<div class="danger-box"><b>整戶維持率提醒</b><br>'+alerts.map(a=>esc(a.name)+' · '+
+        (a.book.issue?esc(a.book.issue):a.book.ratio.toFixed(2)+'% 低於 '+threshold()+'%')).join('<br>')+'</div>';
     }
     if (plan.configured && !plan.paidThisPeriod && plan.daysUntil <= 7) {
       html += '<div class="warn-box">💰 ' + (plan.daysUntil === 0 ? '今天' : plan.daysUntil + ' 天後（' + plan.nextPayDate + '）') +
@@ -694,6 +820,7 @@
       stat('可再投資餘額', money(s.availableCash), s.availableCash < 0 ? 'warn-text' : '', '帳戶現金') +
       stat('持股淨市值', money(mv), '', unpriced ? unpriced + ' 筆沒有股價' : '市值扣除融資') +
       stat('未實現損益', money(unreal, true), tone(unreal), '已實現 ' + money(s.realizedPnl, true)) + '</div>';
+    html += marginCard(marginBook(S.broker));
     if (s.availableCash < 0) html += '<div class="warn-box">⚠ 可再投資餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
     html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">轉入資金使用進度' +
       '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + batchHtml(bp) + '</div></details>';
@@ -702,6 +829,7 @@
     v.innerHTML = html;
 
     $$('.chip[data-b]', v).forEach(function (c) { c.addEventListener('click', function () { S.broker = c.getAttribute('data-b'); renderView(); }); });
+    $('#pledges',v).onclick=manageLinks;
     $('#broker-manage', v).addEventListener('click', brokerManage);
     $$('[data-view]', v).forEach(function (b) { b.addEventListener('click', function () { S.stockView = b.getAttribute('data-view'); renderView(); }); });
     var box = $('#stock-list', v);
@@ -736,6 +864,7 @@
     var p = S.data.prices && S.data.prices[r.code];
     var v = Calc.valuation(r, p ? p.price : null, threshold());
     var lines = [];
+    if (r.method==='現股' && locked(r)) lines.push('🔒 已抵繳 '+locked(r)+' 股 · 未抵繳 '+(Calc.sharesOf(r)-locked(r))+' 股');
     if (!r.code) lines.push('<span class="warn-text">沒有股票代號，無法抓股價（點開可補上）</span>');
     else if (!v) lines.push('股價：尚未取得');
     else {
@@ -748,9 +877,11 @@
       else {
         var m = '融資 ' + money(r.marginAmount);
         if (v && v.maintenance !== null) {
-          var low = v.maintenance < threshold();
-          m += ' · 維持率 <b class="' + (low ? 'warn-text' : '') + '">' + v.maintenance.toFixed(1) + '%</b>' + (low ? '<span class="badge warn">低於 ' + threshold() + '%</span>' : '');
-          if (low) m += '<br><span class="warn-text">建議補繳約 ' + money(Math.ceil(v.needed)) + ' 才能回到門檻</span>';
+          const book=marginBook(r.broker);
+          const add=book.extra.get(r)||0;
+          m+=' · 原始單筆 '+v.maintenance.toFixed(1)+'%';
+          if (book.issue) m+=' · 整戶資料待核對';
+          else if (add) m+=' · 含抵繳 '+(v.maintenance+100*add/n(r.marginAmount)).toFixed(1)+'%';
         }
         lines.push(m);
       }
@@ -766,7 +897,7 @@
       return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name) +
         (r.code ? ' <span class="hint">' + esc(r.code) + '</span>' : '') + '<span class="badge' + (r.method === '融資' ? ' open' : '') + '">' + esc(r.method) + '</span></div>' +
         '<div class="amount">' + money(-n(r.buyAmount) + n(r.marginPaid)) + '</div></div>' +
-        '<div class="sub">' + r.buyDate + ' 買進 · ' + qtyText(r) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div>' + holdingExtra(r) + '</div>';
+        '<div class="sub">' + tradeDay(r.buyDate) + ' 買進 · ' + qtyText(r) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div>' + holdingExtra(r) + '</div>';
     }).join('');
   }
 
@@ -796,14 +927,14 @@
     if (r.kind === '股票') {
       return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name) + '<span class="badge closed">已出場</span></div>' +
         '<div class="amount ' + tone(r.pnl) + '">' + money(r.pnl, true) + '</div></div>' +
-        '<div class="sub">' + esc(r.method) + ' · ' + r.buyDate + ' → ' + r.sellDate + ' · ' + qtyText(r) + ' · 賣出 ' + money(r.sellAmount) + '</div></div>';
+        '<div class="sub">' + esc(r.method) + ' · ' + tradeDay(r.buyDate) + ' → ' + tradeDay(r.sellDate) + ' · ' + qtyText(r) + ' · 賣出 ' + money(r.sellAmount) + '</div></div>';
     }
     var badge = r.kind === '融資還款' ? '<span class="badge open">融資還款</span>' : '<span class="badge">資金</span>';
     if (r.linkType === 'account') badge += '<span class="badge">已同步帳目</span>';
     if (r.linkType === 'loan') badge += '<span class="badge">' + (n(r.buyAmount) > 0 ? '來自放貸' : '已同步放貸') + '</span>';
     return '<div class="list-item" data-id="' + esc(r.id) + '"><div class="row"><div class="main">' + esc(r.name || '資金異動') + badge + '</div>' +
       '<div class="amount ' + tone(r.buyAmount) + '">' + money(r.buyAmount, true) + '</div></div>' +
-      '<div class="sub">' + r.buyDate + (r.kind === '資金' && n(r.fee) ? ' · 匯費 ' + money(r.fee) : '') + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
+      '<div class="sub">' + tradeDay(r.buyDate) + (r.kind === '資金' && n(r.fee) ? ' · 匯費 ' + money(r.fee) : '') + (r.note ? ' · ' + esc(r.note) : '') + '</div></div>';
   }
 
   function stockMenu() {
@@ -866,8 +997,8 @@
     var listHtml = Object.keys(groups).map(function (name) {
       return '<div class="cb-group"><span>' + esc(name) + '</span><button type="button" data-all="' + esc(name) + '">全選這檔</button></div>' +
         groups[name].map(function (r) {
-          return '<div class="cb-item"><input type="checkbox" name="lotIds" value="' + esc(r.id) + '" id="cb-' + esc(r.id) + '" data-name="' + esc(name) + '">' +
-            '<label for="cb-' + esc(r.id) + '">' + r.buyDate + ' · ' + qtyText(r) + ' · ' + esc(r.method) +
+          return '<div class="cb-item"><input type="checkbox" '+(saleBlocked(r)?'disabled ':'')+'name="lotIds" value="' + esc(r.id) + '" id="cb-' + esc(r.id) + '" data-name="' + esc(name) + '">' +
+            '<label for="cb-' + esc(r.id) + '">' + tradeDay(r.buyDate) + ' · ' + qtyText(r) + ' · ' + esc(r.method) + (saleBlocked(r)?' 🔒 請先同步或核對抵繳，無法整筆賣出':'') +
             '<div class="cb-sub">成本 ' + money(-n(r.buyAmount) + n(r.marginPaid)) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div></label></div>';
         }).join('');
     }).join('');
@@ -890,7 +1021,7 @@
       $('[name="sellAmount"]', b).addEventListener('input', sum);
       $$('[data-all]', b).forEach(function (btn) {
         btn.addEventListener('click', function () {
-          var boxes = $$('input[data-name="' + btn.getAttribute('data-all') + '"]', b);
+          var boxes = $$('input[data-name]:enabled', b).filter(x=>x.dataset.name===btn.dataset.all);
           var allOn = boxes.every(function (x) { return x.checked; });
           boxes.forEach(function (x) { x.checked = !allOn; });
           sum();
@@ -898,6 +1029,7 @@
       });
       onSubmit(b, function (o) {
         if (!o.lotIds || !o.lotIds.length) { toast('請至少勾選一筆', true); return; }
+        if (brokerRows().some(r=>o.lotIds.includes(String(r.id)) && saleBlocked(r))) return toast('含已抵繳現股，不能整筆賣出',true);
         return write('sellStockBatch', [o], '已賣出 ' + o.lotIds.length + ' 筆');
       });
     });
@@ -946,7 +1078,7 @@
     var lots = brokerRows().filter(function (r) { return r.kind === '股票' && r.status === '持有中' && r.method === '融資'; });
     openSheet(brokerName(S.broker) + '：融資補繳還款', '<form><div class="hint" style="margin-bottom:10px">補繳後券商直接拿去還一部分融資時使用。會記一筆轉入、一筆轉出互相抵銷，不影響可轉出／可再投資餘額，但會扣「轉入資金使用進度」的額度。</div>' +
       Sel('連結到哪一檔持股（選填）', 'stockId', [['', '不連結']].concat(lots.map(function (r) {
-        return [r.id, r.name + '・' + r.buyDate + '・' + qtyText(r) + (r.marginAmount ? '・融資 ' + money(r.marginAmount) : '')];
+        return [r.id, r.name + '・' + tradeDay(r.buyDate) + '・' + qtyText(r) + (r.marginAmount ? '・融資 ' + money(r.marginAmount) : '')];
       })), '', '', '連結後金額會加進該持股的「累計已追加投入成本」，賣出時算進成本（原始買進金額不變）。') +
       F('名稱（選填）', 'name', 'text', '', 'placeholder="沒填就用持股名稱"') +
       F('日期', 'date', 'date', today(), 'required') +
@@ -986,15 +1118,16 @@
       var h = link ? S.data.stocks.filter(function (x) { return x.id === link.linkId; })[0] : null;
       openSheet('融資還款', '<div class="card">' +
         '<div class="kv"><span class="k">名稱</span><span class="v">' + esc(r.name) + '</span></div>' +
-        '<div class="kv"><span class="k">日期</span><span class="v">' + r.buyDate + '</span></div>' +
+        '<div class="kv"><span class="k">日期</span><span class="v">' + tradeDay(r.buyDate) + '</span></div>' +
         '<div class="kv"><span class="k">金額</span><span class="v">' + money(Math.abs(n(r.buyAmount))) + '</span></div>' +
-        '<div class="kv"><span class="k">連結持股</span><span class="v">' + (h ? esc(h.name) + '・' + h.buyDate : '無') + '</span></div></div>' +
+        '<div class="kv"><span class="k">連結持股</span><span class="v">' + (h ? esc(h.name) + '・' + tradeDay(h.buyDate) : '無') + '</span></div></div>' +
         '<div class="hint" style="margin-bottom:10px">融資還款是一進一出兩筆，要修改請刪除後重新記錄。' + (h ? '刪除時會自動扣回連結持股的累計已追加投入成本。' : '') + '</div>' +
         '<button type="button" class="btn btn-danger btn-block" id="del">刪除這次還款（兩筆）</button>', function (b) {
         $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除這次融資還款？', 'deleteStock', [r.id]); });
       });
       return;
     }
+    if (saleBlocked(r)) return toast('請先同步並核對現股抵繳狀態',true);
     var isMargin = r.method === '融資';
     var sold = r.status === '已出場';
     openSheet(r.name + (sold ? '（已出場）' : ''), '<form>' +
@@ -1018,10 +1151,13 @@
       m.addEventListener('change', function () { $('#margin-wrap', b).hidden = m.value !== '融資'; });
       bindStockName(b);
       onSubmit(b, function (o) {
+        if (linkedLoan(r) && (o.method!==r.method || String(o.code)!==String(r.code))) return toast('已有抵繳紀錄，不可變更代號或買賣方式',true);
         if (o.sellAmount && !o.sellDate) { toast('有賣出金額時請填賣出日期', true); return; }
         return write('updateStock', [r.id, o], '已儲存');
       });
-      $('#del', b).addEventListener('click', function () { confirmDelete('確定刪除「' + r.name + '」這筆紀錄？', 'deleteStock', [r.id]); });
+      $('#del', b).addEventListener('click', function () {
+        if (linkedLoan(r)) return toast('此融資仍有抵繳紀錄，請先核對退回',true);
+        confirmDelete('確定刪除「' + r.name + '」這筆紀錄？', 'deleteStock', [r.id]); });
     });
   }
 
@@ -1182,7 +1318,7 @@
     openSheet('提醒通知', '<form>' +
       Sel('Email 提醒', 'alertsEnabled', [['1', '開啟'], ['', '關閉']], s.alertsEnabled ? '1' : '') +
       F('寄到哪個 Email', 'alertEmail', 'email', s.alertEmail, 'placeholder="' + esc(S.data.alertEmailDefault || '') + '"', '留空就寄到部署 Apps Script 的 Google 帳號') +
-      F('融資維持率門檻（%）', 'maintThreshold', 'number', threshold(), 'min="100" max="300" step="1"', '平日盤中每 30 分鐘檢查一次，低於門檻寄信（同一筆一天最多一封）') +
+      F('融資維持率門檻（%）', 'maintThreshold', 'number', threshold(), 'min="100" max="300" step="1"', '平日盤中每 30 分鐘檢查一次，低於門檻寄信（同一帳戶一天最多一封）') +
       F('繳息日前幾天提醒', 'interestRemindDays', 'number', s.interestRemindDays, 'min="0" max="15" step="1"') +
       '<button class="btn btn-primary btn-block" type="submit">儲存</button>' +
       '<button type="button" class="btn btn-secondary btn-block" id="test" style="margin-top:8px">寄一封測試信</button></form>', function (b) {
