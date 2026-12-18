@@ -14,7 +14,7 @@
   };
   var TABS = [
     ['dashboard', '📊', '總覽'], ['loan', '🏦', '放貸'], ['interest', '💰', '利息'],
-    ['account', '🧾', '帳目'], ['stock', '📈', '證券'], ['report', '📑', '報表']
+    ['account', '🧾', '帳目'], ['stock', '📈', '證券'], ['report', '📑', '報表'], ['fund','📅','用款']
   ];
   var CAT = Calc.CATEGORY_LABELS;
 
@@ -83,10 +83,11 @@
   }
 
   function setData(data) {
+    if(data.guest){S.tab='fund';localStorage.removeItem(LS.cache);}
     S.data = data;
     S.syncedAt = new Date();
     S.offline = false;
-    try { localStorage.setItem(LS.cache, JSON.stringify({ at: Date.now(), data: data })); } catch (e) { /* 空間不足就算了 */ }
+    if(!data.guest) try { localStorage.setItem(LS.cache, JSON.stringify({ at: Date.now(), data: data })); } catch (e) { /* 空間不足就算了 */ }
     if (!S.broker || !brokers().some(function (b) { return b.id === S.broker; })) S.broker = brokers()[0] ? brokers()[0].id : null;
   }
 
@@ -99,7 +100,7 @@
       setData(j.data);
       render();
     }).catch(function (e) {
-      if (e.code === 'AUTH') { toast('存取金鑰錯誤，請重新設定', true); S.cfg.token = ''; localStorage.removeItem(LS.token); render(); return; }
+      if (e.code === 'AUTH') { closeSheet();S.data=null;localStorage.removeItem(LS.cache); toast('存取金鑰錯誤，請重新設定', true); S.cfg.token = ''; localStorage.removeItem(LS.token); render(); return; }
       S.offline = true;
       toast('無法連線：' + e.message, true);
     }).then(function () {
@@ -294,9 +295,10 @@
       bindTopbar();
       return;
     }
+    if(S.data.guest)S.tab='fund';
     root.innerHTML = topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
       (fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
-      '<nav class="bottom-nav">' + TABS.map(function (t) {
+      '<nav class="bottom-nav">' + (S.data.guest?TABS.filter(t=>t[0]==='fund'):TABS).map(function (t) {
         return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + t[1] + '</span>' + t[2] + '</button>';
       }).join('') + '</nav>';
     bindTopbar();
@@ -317,7 +319,7 @@
   function bindTopbar() {
     var r = $('#btn-refresh'), s = $('#btn-settings');
     if (r) r.addEventListener('click', function () { refresh(true); });
-    if (s) s.addEventListener('click', openSettings);
+    if (s) s.addEventListener('click', ()=>S.data&&S.data.guest?renderSetupSheet():openSettings());
   }
   function renderStatus() {
     var el = $('#status-line');
@@ -339,7 +341,7 @@
   function renderView() {
     var v = $('#view');
     if (!v) return;
-    ({ dashboard: viewDashboard, loan: viewLoan, interest: viewInterest, account: viewAccount, stock: viewStock, report: viewReport }[S.tab] || viewDashboard)(v);
+    ({ fund:viewFunds, dashboard: viewDashboard, loan: viewLoan, interest: viewInterest, account: viewAccount, stock: viewStock, report: viewReport }[S.tab] || viewDashboard)(v);
   }
 
   // ========================= 第一次設定 =========================
@@ -521,6 +523,109 @@
     return t;
   }
 
+  function fundKey(size) {
+    return Array.from(crypto.getRandomValues(new Uint8Array(size)),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  function fundWrite(op,d) {
+    if(S.offline||S.loading)return toast('請先連線同步',true);
+    return write('fund',[op,d],'用款資料已更新').catch(e=>{
+      if(op==='pay'||op==='resume'){closeSheet();refresh(true);toast('請同步核對撥款結果，勿重複登記。'+e.message,true);}
+      throw e;
+    });
+  }
+  function fundOpen(r){return !r.cancelled && r.paid<r.amount;}
+  function fundRows(){
+    return S.data.funds.rows.slice().sort((a,b)=>Number(fundOpen(b))-Number(fundOpen(a))||a.day.localeCompare(b.day));
+  }
+  function fundSummary(){
+    if(!S.data.funds)return '';
+    const rows=fundRows().filter(fundOpen),next=rows[0],now=Date.parse(today());
+    const sum=days=>rows.reduce((v,r)=>v+(Date.parse(r.day)-now<=days*86400000?r.amount-r.paid:0),0);
+    return '<div class="card"><div class="card-title">待撥款合計 <b>'+money(sum(Infinity))+'</b></div>'+
+      (next?'<div class="'+(next.day<today()?'warn-text':'sub')+'">'+(next.day<today()?'已逾期':'下一筆')+' · '+esc(next.day)+' · '+esc(next.purpose||'未填用途')+' · '+money(next.amount-next.paid)+'</div>'+
+      [3,7,30].map(d=>'<div class="kv"><span class="k">'+d+' 天內（含逾期）</span><b>'+money(sum(d))+'</b></div>').join(''):
+      '<p class="hint">目前沒有待撥款需求</p>')+
+      (S.tab==='dashboard'?'<button id="go-fund" class="btn btn-block">查看用款需求</button>':'')+'</div>';
+  }
+  function fundCenter(){
+    const events=fundRows().flatMap(r=>r.events.map(e=>({r,e}))).sort((a,b)=>b.e.at.localeCompare(a.e.at));
+    openSheet('用款通知中心',events.map(({r,e})=>'<div class="card"><div class="sub">'+esc(e.at)+'</div><b>'+esc(e.title)+'</b><div>'+esc(r.day)+' · '+esc(r.purpose||'未填用途')+' · '+money(r.amount)+'</div></div>').join('')||'<p>目前沒有通知</p>');
+  }
+  function fundForm(r){
+    const id=r?r.id:'rq_'+fundKey(16);
+    openSheet(r?'修改用款':'新增用款需求','<form>'+
+      F('預計用款日期','day','date',r?r.day:today(),'required')+
+      F('需求金額（元）','amount','number',r?r.amount:'','required min="1" step="1"')+
+      F('用途（選填）','purpose','text',r?r.purpose:'','maxlength="80"')+
+      F('備註（選填）','note','text',r?r.note:'','maxlength="300"')+
+      '<p class="hint">登記需求不扣款。尚未撥款前可修改或取消。</p><button class="btn btn-primary btn-block" type="submit">儲存需求</button></form>',
+      b=>onSubmit(b,d=>fundWrite(r?'edit':'create',{...d,id,amount:Number(d.amount),rev:r?r.rev:0})));
+  }
+  function fundPay(r){
+    const max=r.amount-r.paid;
+    const sources=[['','請選擇扣款帳戶'],['loan','放貸帳戶'],...brokers().map(b=>[b.id,b.name+'（證券）'])];
+    openSheet('登記實際撥款','<form><p>'+esc(r.day)+' · '+esc(r.purpose||'未填用途')+' · 尚需 '+money(max)+'</p>'+
+      Sel('資金來源','source',sources,'','required')+F('實際撥款日期','day','date',today(),'required max="'+today()+'"')+
+      F('本次金額（元）','amount','number',max,'required min="1" step="1" max="'+max+'"')+
+      '<p class="hint">只記錄已完成的匯款。自動扣來源並登記勤洋營運資金，請勿另行重複記帳。確認後不能單獨修改連動帳目。</p>'+
+      '<button type="submit" class="btn btn-primary btn-block">確認已撥款</button></form>',b=>onSubmit(b,d=>{
+        const src=sources.find(x=>x[0]===d.source);
+        if(src&&d.source&&confirm(d.day+' 已從'+src[1]+'撥款 '+money(d.amount)+' 元？僅記帳，不會轉帳。'))return fundWrite('pay',{...d,amount:Number(d.amount),id:r.id,rev:r.rev});
+      }));
+  }
+  function fundSettings(){
+    const p=S.data.funds;
+    if(!p)return toast('請先同步新版資料',true);
+    const opts=[['yes','開啟'],['no','關閉']];
+    openSheet('用款提醒與權限','<form>'+
+      F('提前提醒天數（0 為當天）','days','text',p.days.join(','),'','留空預設 7、3、1 天及當天。每天台北時間早上 8 點後檢查。')+
+      Sel('逾期每日提醒','overdue',opts,p.overdue?'yes':'no')+
+      Sel('用款 Email 通知','mail',opts,p.mail?'yes':'no')+
+      '<p class="hint">管理者通知寄至 Apps Script 執行帳號。申請者僅在開放期間收到自己申請的撥款通知。</p>'+
+      F('申請者收件信箱（留空不寄）','email','email',p.email,'maxlength="150"')+
+      '<button class="btn btn-primary btn-block" type="submit">儲存通知設定</button></form>'+
+      '<div class="card"><b>勤洋申請者 · '+(p.enabled?'已開放':'尚未開放')+'</b><p class="hint">只可查看自己的申請及撥款進度。請勿提供管理者金鑰。變更通知設定請先儲存。</p>'+
+      '<button class="btn btn-block" id="access">'+(p.enabled?'停用並作廢申請者金鑰':'開放並產生申請者金鑰')+'</button></div>',b=>{
+        onSubmit(b,d=>fundWrite('prefs',{...d,mail:d.mail==='yes',overdue:d.overdue==='yes'}));
+        $('#access',b).onclick=async()=>{
+          if(!confirm(p.enabled?'確定停用申請者？':'確定開放申請者？同一申請者可查看過去自行送出的需求。'))return;
+          if(S.offline||S.loading)return toast('請先同步',true);
+          const key='qyreq_'+fundKey(32);
+          try{
+            await fundWrite(p.enabled?'disable':'enable',p.enabled?{}:{key});
+            if(!p.enabled&&S.data.funds.enabled)openSheet('申請者專用連線資料','<p>金鑰只顯示一次。請私下提供以下資料，遺失時先停用再重新開放。</p>'+F('App 網址','app','text',location.origin+location.pathname,'readonly')+F('API 網址','url','text',S.cfg.url,'readonly')+F('申請者金鑰','key','text',key,'readonly'));
+          }catch(e){toast(e.message,true);}
+        };
+      });
+  }
+  function viewFunds(v){
+    if(!S.data.funds){v.innerHTML='<div class="card">請連線並重新同步用款資料。</div>';return;}
+    const rows=fundRows(),guest=S.data.guest;
+    v.innerHTML='<div class="card-title">'+(guest?'我的用款申請':'勤洋用款管理')+'<button class="chip" id="inbox">🔔 通知中心</button></div>'+
+      fundSummary()+'<button class="btn btn-primary btn-block" id="request">＋ 新增用款需求</button>'+
+      (guest?'':'<button class="btn btn-block" id="prefs">提醒與申請者權限 · '+(S.data.funds.enabled?'已開放':'尚未開放')+'</button>')+
+      rows.map((r,i)=>{
+        const state=r.cancelled?'已取消':r.pending?'帳務待補齊':r.paid===r.amount?'已完成':r.paid?'部分撥款':'待撥款';
+        return '<div class="card fund-entry" style="margin-top:12px;overflow-wrap:anywhere"><div class="card-title">'+esc(r.day)+'<span class="badge">'+state+'</span></div>'+
+          '<b>'+esc(r.purpose||'未填用途')+' · '+money(r.amount)+'</b>'+(r.byGuest&&!guest?' · 申請者登記':'')+
+          (r.note?'<p class="sub">'+esc(r.note)+'</p>':'')+
+          '<div class="kv"><span>已撥 '+money(r.paid)+'</span><b>尚需 '+money(r.cancelled?0:r.amount-r.paid)+'</b></div>'+
+          r.payments.map(x=>'<div class="sub">'+esc(x.day)+' · '+money(x.amount)+(guest?'':' · '+esc(x.source==='loan'?'放貸':brokerName(x.source)))+'</div>').join('')+
+          (r.pending?'<button class="btn" data-f="resume">補齊連動帳務 '+money(r.pending.amount)+'</button>':fundOpen(r)?
+          (!r.paid?'<button class="chip" data-f="edit">修改</button> <button class="chip" data-f="cancel">取消需求</button> ':'')+
+          (guest?'':'<button class="chip" data-f="pay">登記撥款</button>'):'')+'</div>';
+      }).join('');
+    $('#request',v).onclick=()=>fundForm();
+    $('#inbox',v).onclick=fundCenter;
+    if(!guest)$('#prefs',v).onclick=fundSettings;
+    $$('.fund-entry',v).forEach((card,i)=>$$('[data-f]',card).forEach(btn=>btn.onclick=()=>{
+      const op=btn.dataset.f,r=rows[i];
+      if(op==='edit')return fundForm(r);
+      if(op==='pay')return fundPay(r);
+      if(confirm(op==='cancel'?'確定取消這筆需求？':'只補齊已登記的撥款帳務，確定繼續？'))fundWrite(op,{id:r.id,rev:r.rev}).catch(()=>{});
+    }));
+  }
+
   function viewDashboard(v) {
     var D = S.data, d = Calc.dashboard(D), set = settings();
     var ps = Calc.profitShare(D, set.profitShareMine);
@@ -570,7 +675,8 @@
       '<div class="kv"><span class="k">勤洋（' + ps.partnerShare + '%）</span><span class="v ' + tone(ps.partnerAmount) + '">' + money(ps.partnerAmount, true) + '</span></div>' +
       '<div class="hint" style="margin-top:8px">只算已經賣掉變現的損益；利息與借款相關費用先還給你，剩下才依比例分配。</div></div>';
 
-    v.innerHTML = html;
+    v.innerHTML = fundSummary()+html;
+    if($('#go-fund',v))$('#go-fund',v).onclick=()=>switchTab('fund');
     $$('[data-broker]', v).forEach(function (el) {
       el.addEventListener('click', function () { S.broker = el.getAttribute('data-broker'); switchTab('stock'); });
     });
@@ -623,6 +729,7 @@
   }
 
   function loanForm(r) {
+    if(r&&String(r.id).startsWith('fp_'))return switchTab('fund');
     if (r && r.srcType) {
       var where = r.srcType === 'interest' ? '利息' : '證券';
       openSheet('放貸紀錄', '<div class="card"><div class="kv"><span class="k">日期</span><span class="v">' + r.date + '</span></div>' +
@@ -772,6 +879,7 @@
   }
 
   function accountForm(r) {
+    if(r&&String(r.id).startsWith('fp_'))return switchTab('fund');
     if (r && r.srcType === 'stock') {
       openSheet('帳目紀錄', '<div class="card"><div class="kv"><span class="k">名目</span><span class="v">' + esc(r.name) + '</span></div>' +
         '<div class="kv"><span class="k">日期</span><span class="v">' + r.date + '</span></div>' +
@@ -1040,6 +1148,7 @@
   }
 
   function cashForm(r) {
+    if(r&&String(r.id).startsWith('fp_'))return switchTab('fund');
     var amt = r ? n(r.buyAmount) : 0;
     var sync = r ? (r.linkType === 'account' || r.linkType === 'loan' ? r.linkType : 'none') : 'none';
     openSheet(r ? '修改資金異動' : brokerName(S.broker) + '：資金轉入／轉出', '<form>' +
@@ -1115,6 +1224,7 @@
   }
 
   function stockDetail(r) {
+    if(r&&String(r.id).startsWith('fp_'))return switchTab('fund');
     if (r.kind === '資金') { cashForm(r); return; }
     if (r.kind === '融資還款') {
       var pair = S.data.stocks.filter(function (x) { return x.pairId && x.pairId === r.pairId; });
@@ -1302,6 +1412,7 @@
     var issues = Calc.healthCheck(S.data);
     var errs = issues.filter(function (i) { return i.level === 'error'; }).length;
     openSheet('設定', '<div class="menu-list">' +
+      '<button type="button" class="btn" data-s="fund">📅 用款提醒與申請者權限</button>' +
       '<button type="button" class="btn" data-s="alerts">🔔 提醒通知<span class="d">' + (s.alertsEnabled ? '開啟' : '關閉') + '・門檻 ' + threshold() + '%</span></button>' +
       '<button type="button" class="btn" data-s="loan">🏦 放款條件<span class="d">' + (n(s.loanRate) ? s.loanRate + '%・每月 ' + s.loanPayDay + ' 號' : '尚未設定') + '</span></button>' +
       '<button type="button" class="btn" data-s="brokers">📈 證券帳戶<span class="d">' + brokers().length + ' 個</span></button>' +
@@ -1311,7 +1422,7 @@
       '<div class="hint" style="text-align:center;margin-top:6px">伺服器時間 ' + esc(S.data.serverTime || '') + '</div>', function (b) {
       $$('[data-s]', b).forEach(function (btn) {
         btn.addEventListener('click', function () {
-          ({ alerts: alertsForm, loan: loanTermsForm, brokers: brokerManage, trash: trashView, health: healthView, conn: renderSetupSheet })[btn.getAttribute('data-s')]();
+          ({ fund:fundSettings, alerts: alertsForm, loan: loanTermsForm, brokers: brokerManage, trash: trashView, health: healthView, conn: renderSetupSheet })[btn.getAttribute('data-s')]();
         });
       });
     });
@@ -1370,12 +1481,15 @@
       '<button class="btn btn-primary btn-block" type="submit">儲存並重新連線</button>' +
       '<button type="button" class="btn btn-danger btn-block" id="logout" style="margin-top:8px">清除這支手機上的設定與資料</button></form>', function (b) {
       onSubmit(b, function (o) {
+        if(o.url!==S.cfg.url&&!o.token)return toast('變更網址時請重新輸入金鑰',true);
+        localStorage.removeItem(LS.cache);
+        S.data=null;S.tab='dashboard';S.stockList=null;
         S.cfg.url = o.url;
         if (o.token) S.cfg.token = o.token;
         localStorage.setItem(LS.url, S.cfg.url);
         localStorage.setItem(LS.token, S.cfg.token);
         closeSheet();
-        return refresh(true);
+        render();return refresh(true);
       });
       $('#logout', b).addEventListener('click', function () {
         if (!window.confirm('會清除這支手機上的 API 網址、金鑰與快取資料（Google Sheet 上的資料不受影響），確定？')) return;
@@ -1389,7 +1503,7 @@
   function boot() {
     try {
       var c = JSON.parse(localStorage.getItem(LS.cache) || 'null');
-      if (c && c.data && S.cfg.token) { setData(c.data); S.syncedAt = new Date(c.at); }
+      if (c && c.data && S.cfg.token && !S.cfg.token.startsWith('qyreq_')) { setData(c.data); S.syncedAt = new Date(c.at); }
     } catch (e) { /* 快取壞掉就重抓 */ }
     render();
     if (S.cfg.url && S.cfg.token) refresh(!S.data);
