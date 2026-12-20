@@ -332,7 +332,7 @@
     }
     if(S.data.guest)S.tab='fund';
     root.innerHTML = rail()+topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
-      (fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
+      (S.tab!=='stock' && fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
       '<nav class="bottom-nav">' + (S.data.guest?TABS.filter(t=>t[0]==='fund'):[['dashboard','🏠','首頁'],TABS[4],['quick','＋','新增'],['fund','📅','用款'+unread()],['more','☰','更多']]).map(function (t) {
         return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + glyph(t[0]) + '</span>' + t[2] + '</button>';
       }).join('') + '</nav>';
@@ -503,15 +503,16 @@
   }
   function marginCard(t) {
     const ratio=t.ratio===null ? (t.loans.length?'待核對':'無融資') : t.ratio.toFixed(2)+'%';
-    return '<div class="card"><div class="card-title">整戶維持率（估算）<span class="'+
-      (t.ratio!==null && t.ratio<threshold()?'warn-text':'')+'">'+ratio+'</span></div>'+
-      (t.issue?'<div class="warn-text">'+esc(t.issue)+'</div>':
-      '<div class="sub">融資市值 '+money(t.base)+' ＋ 保證金 '+money(t.deposit)+' ＋ 現股抵繳 '+money(t.pledged)+
-      '<br>融資餘額 '+money(t.debt)+(t.ratio!==null?' · 未含現股 '+((t.base+t.deposit)*100/t.debt).toFixed(2)+'%':'')+'</div>')+
-      '<div class="hint">依最近股價估算，實際認列與追繳以券商為準。</div>'+
-      stress(t)+
-      '<button class="btn btn-block" id="pledges">擔保品管理（'+t.items.length+'）</button>'+
-      '</div>';
+    const low=t.ratio!==null&&t.ratio<threshold();
+    const line=(title,value)=>'<div class="kv"><span>'+title+'</span><b>'+value+'</b></div>';
+    return '<section class="card coverage"><div class="cover-line"><b>整戶維持率（估）</b><strong class="'+(low?'warn-text':'')+'">'+ratio+'</strong>'+
+      '<button class="btn btn-secondary btn-sm" id="pledges">擔保品管理 · '+t.items.length+'</button></div>'+
+      (t.issue?'<div class="warn-box">'+esc(t.issue)+'</div>':'')+
+      (low?'<div class="danger-box">低於警戒值 '+threshold()+'%，請向券商確認。</div>':'')+
+      (t.loans.length?'<details><summary>明細與壓力測試'+(t.ratio===null?'':' · 警戒值 '+threshold()+'%')+'</summary>'+
+      (t.issue?'':line('融資市值',money(t.base))+line('保證金',money(t.deposit))+line('現股抵繳',money(t.pledged))+line('融資餘額',money(t.debt))+
+      (t.ratio!==null?line('未含現股維持率',((t.base+t.deposit)*100/t.debt).toFixed(2)+'%'):''))+
+      '<div class="hint">依最近股價估算，實際認列與追繳以券商為準。</div>'+stress(t)+'</details>':'')+'</section>';
   }
   function manageLinks() {
     if (brokerRows().some(r=>r.kind==='股票' && r.pledges===undefined)) return toast('請先同步新版資料',true);
@@ -1241,21 +1242,22 @@
     });
     var html = '<div class="chips">' + brokers().map(function (b) {
       return '<button type="button" class="chip' + (b.id === S.broker ? ' active' : '') + '" data-b="' + esc(b.id) + '">' + esc(b.name) + '</button>';
-    }).join('') + '<button type="button" class="chip" id="broker-manage">＋ 帳戶</button></div>';
-    html += '<div class="stat-grid">' +
+    }).join('') + '<button type="button" class="chip" id="broker-manage">管理帳戶</button></div>';
+    html += '<div class="stat-grid portfolio">' +
       stat('可撥給勤洋（估）', money(a.available), '', '待交割 '+money(a.hold)) +
       stat('可買股金額', money(a.buy), '', '含限投資 '+money(a.locked)) +
       stat('持股淨市值', money(mv), '', unpriced ? unpriced + ' 筆沒有股價' : '市值扣除融資') +
       stat('未實現損益', money(unreal, true), tone(unreal), '已實現 ' + money(s.realizedPnl, true)) + '</div>';
     html += marginCard(marginBook(S.broker));
     if (s.availableCash < 0) html += '<div class="warn-box">⚠ 帳面餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
-    html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">本戶轉入批次（含再投入）' +
-      '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + batchHtml(bp) + '</div></details>';
-    html += '<div class="seg"><button type="button" data-view="open" class="' + (S.stockView === 'open' ? 'active' : '') + '">持有中（' + open.length + '）</button>' +
-      '<button type="button" data-view="history" class="' + (S.stockView === 'history' ? 'active' : '') + '">進出紀錄</button></div><div id="stock-list"></div>';
+    html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">本戶轉入進度' +
+      '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + '<p class="hint">含再投入的轉入批次</p>' + batchHtml(bp) + '</div></details>';
+    html += '<div class="trade-tabs"><div class="seg"><button type="button" data-view="open" class="' + (S.stockView === 'open' ? 'active' : '') + '">持有中（' + open.length + '）</button>' +
+      '<button type="button" data-view="history" class="' + (S.stockView === 'history' ? 'active' : '') + '">進出紀錄</button></div><button class="btn btn-primary btn-sm" id="stock-add">＋ 交易</button></div><div id="stock-list"></div>';
     v.innerHTML = html;
 
     $$('.chip[data-b]', v).forEach(function (c) { c.addEventListener('click', function () { S.broker = c.getAttribute('data-b'); renderView(); }); });
+    $('#stock-add',v).onclick=stockMenu;
     $('#pledges',v).onclick=manageLinks;
     $('#broker-manage', v).addEventListener('click', brokerManage);
     $$('[data-view]', v).forEach(function (b) { b.addEventListener('click', function () { S.stockView = b.getAttribute('data-view'); renderView(); }); });
@@ -1323,6 +1325,19 @@
 
   function drawOpen(box, open) {
     if (!open.length) { box.innerHTML = '<div class="empty-hint">目前沒有持有中的股票</div>'; return; }
+    if(open.length>3){
+      box.innerHTML='<input type="search" class="stock-query" aria-label="搜尋持股" placeholder="搜尋股票名稱或代號"><div class="positions"></div>';
+      const input=$('.stock-query',box),list=$('.positions',box);
+      input.oninput=()=>{
+        const q=input.value.trim().toLowerCase();
+        const matches=open.filter(r=>[r.name,r.code].some(x=>String(x||'').toLowerCase().includes(q)));
+        if(matches.length)drawPositions(list,matches);
+        else list.innerHTML='<div class="empty-hint">找不到符合的持股</div>';
+      };
+      input.oninput();
+    }else drawPositions(box,open);
+  }
+  function drawPositions(box,open){
     var sorted = open.slice().sort(function (a, b) { return a.name === b.name ? (a.buyDate < b.buyDate ? -1 : 1) : a.name.localeCompare(b.name, 'zh-Hant'); });
     const groups=new Map();
     for(const r of sorted){

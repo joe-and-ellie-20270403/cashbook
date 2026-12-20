@@ -355,3 +355,47 @@ progress::-webkit-progress-value{background:#109981;border-radius:8px}
  .periods b{margin:0}
 }
 @media(min-width:760px) and (max-width:979px){.stat-grid>.stat:first-child:nth-last-child(4){grid-column:auto}.stat-grid:has(>.stat:nth-child(4)){grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* 證券戶摘要與本戶交易 */
+.view[data-page=stock]>.chips{margin-bottom:8px}
+.portfolio.stat-grid{gap:0;overflow:hidden;border-radius:var(--radius);background:var(--card-bg);box-shadow:var(--shadow);border:1px solid var(--border);margin-bottom:9px}
+.portfolio .stat{border:0;border-radius:0;box-shadow:none;padding:12px 14px;overflow-wrap:anywhere}
+.portfolio .stat:nth-child(-n+2){background:#10394a;color:white}
+.portfolio .stat:nth-child(2){background:linear-gradient(110deg,#10394a,#086358)}
+.portfolio .stat:nth-child(-n+2) :is(.label,.sub){color:#d3eeec}
+.portfolio .stat:nth-child(even){position:relative}
+.portfolio .stat:nth-child(even):before{content:'';position:absolute;left:0;top:16%;height:68%;border-left:1px solid var(--border)}
+.portfolio .stat:nth-child(2):before{opacity:.24}
+.coverage,.view[data-page=stock]>details.card{margin-bottom:9px;padding:9px 13px}
+.cover-line,.trade-tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cover-line{font-size:14px}
+.cover-line strong{font-size:19px}
+#pledges{margin-left:auto;padding:8px 10px;font-size:13px}
+.coverage details>summary{padding:7px 0 3px;font-size:14px;color:var(--muted)}
+.coverage .risk{padding:4px 0}
+.view[data-page=stock]>details.card>summary{min-height:29px;font-size:14px}
+.view[data-page=stock]>details.card>summary:before{content:'▸';color:var(--primary-light)}
+.view[data-page=stock]>details[open].card>summary:before{content:'▾'}
+.view[data-page=stock]>details.card>summary .hint{margin-left:auto}
+.trade-tabs{margin:12px 0 10px}
+.trade-tabs .seg{flex:1;margin:0;min-width:0}
+.trade-tabs button{font-size:14px;white-space:nowrap}
+#stock-add{min-height:44px}
+.stock-query{width:100%;height:42px;border-radius:12px;border:1px solid var(--border);background:var(--input-bg);color:var(--text);font-size:16px;padding:0 14px;margin-bottom:9px}
+@media(max-width:389px){
+ .portfolio .stat{padding:9px 10px}
+ .portfolio .stat .sub{font-size:12px}
+ .cover-line{font-size:13px;gap:4px}
+ .cover-line strong{font-size:16px}
+ #pledges{padding:6px;font-size:12px}
+ .trade-tabs button{font-size:13px}
+ #stock-add{padding:7px}
+}
+@media(min-width:980px){
+ .coverage{display:grid;grid-template-columns:minmax(325px,1fr) 1fr;column-gap:24px;align-items:start}
+ .coverage details{grid-column:2;grid-row:1}
+ .coverage .warn-box,.coverage .danger-box{grid-column:1/-1}
+ .trade-tabs .seg{max-width:480px}
+ #stock-add{margin-left:auto}
+ .positions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+}
