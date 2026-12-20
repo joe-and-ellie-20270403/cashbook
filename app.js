@@ -1212,7 +1212,7 @@
       stat('未實現損益', money(unreal, true), tone(unreal), '已實現 ' + money(s.realizedPnl, true)) + '</div>';
     html += marginCard(marginBook(S.broker));
     if (s.availableCash < 0) html += '<div class="warn-box">⚠ 帳面餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
-    html += progressPanel(q)+'<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">本戶轉入批次（含再投入）' +
+    html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">本戶轉入批次（含再投入）' +
       '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + batchHtml(bp) + '</div></details>';
     html += '<div class="seg"><button type="button" data-view="open" class="' + (S.stockView === 'open' ? 'active' : '') + '">持有中（' + open.length + '）</button>' +
       '<button type="button" data-view="history" class="' + (S.stockView === 'history' ? 'active' : '') + '">進出紀錄</button></div><div id="stock-list"></div>';
