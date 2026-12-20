@@ -682,7 +682,7 @@
           r.payments.map((x,j)=>'<div class="sub">'+esc(x.day)+' · '+(x.amount<0?'沖銷 ':'')+money(x.amount)+(guest?'':' · '+esc(x.source==='loan'?'放貸':brokerName(x.source))+
             (x.reason?' · '+esc(x.recorded)+' '+esc(x.reason):r.payments.some(y=>y.reverses===x.id)?' · 已沖銷':!r.pending&&x.amount>0?'<button class="chip" data-f="reverse" data-index="'+j+'">沖銷</button>':''))+'</div>').join('')+
           (r.pending?'<button class="btn" data-f="resume">補齊連動帳務 '+money(r.pending.amount)+'</button>':fundOpen(r)?
-          (!r.paid?'<button class="chip" data-f="edit">修改</button> <button class="chip" data-f="cancel">取消需求</button> ':'')+
+          (!r.paid&&(guest||!r.byGuest)?'<button class="chip" data-f="edit">修改</button> <button class="chip" data-f="cancel">取消需求</button> ':'')+
           (guest?'':'<button class="chip" data-f="pay">登記撥款</button>'):'')+'</div>';
       }).join('')+'</div>';
     $('#request',v).onclick=()=>fundForm();
@@ -1769,27 +1769,27 @@
 
   // ========================= 設定 =========================
   const memberPages={
-    fund:['自己的用款申請','含本人的撥款進度。刪除為取消未撥款申請。'],
+    fund:['自己的用款申請','含本人的撥款進度。只能修改或取消尚未撥款的申請。'],
     account:['帳目明細','含全部營運、借款費用及其他帳目。'],
     loan:['放貸帳戶','含全部放貸流水、利息扣款與備註。'],
-    interest:['貸款利息','寫入會連動放貸，兩頁須開放相同操作。'],
-    stock:['證券紀錄','全部券商、持股及歷史交易。修改含登記賣出。'],
+    interest:['貸款利息','利息日期、金額及備註。'],
+    stock:['證券紀錄','全部券商、持股及歷史交易。含買賣價格與損益。'],
     dashboard:['資金總覽','放貸餘額、證券現金、淨市值及營運資金合計。',true],
     payments:['全體撥款紀錄','所有申請的撥款日期、用途與金額。',true],
     report:['統計報表','每月交易、損益、利息及費用彙總。',true],
     share:['分潤試算','淨利、分配比例及雙方金額。',true]
   };
-  const memberOps=['查看','新增','修改','刪除'];
+  const memberOps=['查看','新增','修改','取消'];
   function accessForm(){
     const c=S.data.member;
     if(!c)return toast('請同步新版後端',true);
     const enabled=S.data.funds.enabled;
     openSheet('使用者權限管理 · 弟弟','<form><div class="warn-box">'+
       (enabled?'儲存後，所有持有申請者金鑰的人都會套用這組權限。':'申請者尚未開放。可先設定，再從用款提醒頁開放金鑰。')+
-      ' 新增、修改與刪除會變更正式帳務，包含既有紀錄。連動紀錄由管理者處理。</div>'+
-      Object.entries(memberPages).map(([k,[label,desc,summary]])=>
+      ' 只有自己的用款申請可操作。其餘頁面勾選後僅可查看，包含歷史資料。</div>'+
+      Object.entries(memberPages).map(([k,[label,desc]])=>
         '<section class="card"><b>'+label+'</b><div class="hint">'+desc+'</div><div style="display:flex;flex-wrap:wrap;gap:4px">'+
-        memberOps.slice(0,summary?1:4).map((op,i)=>'<label style="display:flex;align-items:center;min-height:44px;flex:1;font-size:14px;white-space:nowrap"><input type="checkbox" style="width:18px;height:18px" aria-label="'+label+op+'" data-pagekey="'+k+'" value="'+(1<<i)+'"'+(c.rules[k]&(1<<i)?' checked':'')+'>'+op+'</label>').join('')+'</div></section>').join('')+
+        memberOps.slice(0,k==='fund'?4:1).map((op,i)=>'<label style="display:flex;align-items:center;min-height:44px;flex:1;font-size:14px;white-space:nowrap"><input type="checkbox" style="width:18px;height:18px" aria-label="'+label+op+'" data-pagekey="'+k+'" value="'+(1<<i)+'"'+(c.rules[k]&(1<<i)?' checked':'')+'>'+op+'</label>').join('')+'</div></section>').join('')+
       '<button class="btn btn-secondary btn-block" type="button" id="member-reset">只保留原有用款權限</button><button class="btn btn-primary btn-block" type="submit">儲存權限</button></form>',b=>{
       const boxes=$$('[data-pagekey]',b);
       for(const x of boxes)x.onchange=()=>{
@@ -1805,7 +1805,7 @@
           rules[k]=selected.reduce((v,y)=>v|Number(y.value),0);
           if(rules[k])lines.push(memberPages[k][0]+'　'+selected.map(y=>memberOps[Math.log2(Number(y.value))]).join('、'));
         }
-        if((rules.interest&14)&~rules.loan)return toast('利息連動放貸，請勾選對應放貸權限',true);
+
         if(S.offline||S.loading)return toast('請先同步',true);
         if(confirm('確認儲存弟弟的權限？未列出的頁面不開放。\n'+(lines.join('\n')||'全部關閉')))return write('saveMember',[{rev:c.rev,rules}],'權限已更新');
       });
@@ -1837,28 +1837,18 @@
       v.innerHTML=cards([['可分潤淨利',a.netProfit],['管理者 '+a.myShare+'%',a.myAmount],['勤洋 '+a.partnerShare+'%',a.partnerAmount]]);return;
     }
     const rows=(d[k==='interest'?'interests':k==='loan'?'loans':k==='account'?'accounts':k==='stock'?'stocks':'payments']||[]).slice().reverse();
-    const stock=k==='stock',canEdit=bits&4,canDelete=bits&8,canAdd=bits&2;
-    const auth=r=>!r.srcType&&!r.linkType&&!r.pairId&&!String(r.id).startsWith('fp_')&&(!stock||['股票','資金'].includes(r.kind));
-    const buttons=stock?[[canAdd,'buy','登記買進'],[canAdd,'cash','資金異動'],[canEdit,'sell','登記賣出']]:[[canAdd,'new','新增紀錄']];
+    const stock=k==='stock';
     v.innerHTML=head+(stock?'<div class="chips">'+brokers().map(b=>'<button class="chip '+(b.id===S.broker?'active':'')+'" data-b="'+esc(b.id)+'">'+esc(b.name)+'</button>').join('')+'</div>':'')+
-      '<div class="chips">'+buttons.filter(x=>x[0]&&(!stock||S.broker)).map(x=>'<button class="chip" data-create="'+x[1]+'">'+x[2]+'</button>').join('')+'</div>'+
+      '<p class="hint">僅供查看</p>'+
       (rows.map((r,i)=>{
         if(stock&&r.broker!==S.broker)return '';
         return '<article class="card" style="overflow-wrap:anywhere"><div class="kv"><b>'+esc(r.name||r.purpose||memberPages[k][0])+'</b><b>'+money(stock?r.buyAmount:r.amount)+'</b></div>'+
           '<div>'+esc(r.date||r.day||r.buyDate)+' '+esc(stock?[r.code,r.method,r.status].join(' '):CAT[r.category]||'')+'</div>'+
           (stock&&r.kind==='股票'?'<p>'+esc(qtyText(r))+' · 買價 '+esc(r.buyPrice||'—')+(r.sellDate?' · '+esc(r.sellDate)+' 賣出 '+money(r.sellAmount)+' · 損益 '+money(r.pnl):holdingExtra(r))+'</p>':'')+
           '<p class="hint">'+esc(r.note||'')+'</p>'+
-          (auth(r)&&canEdit?'<button class="chip" data-editrow="'+i+'">修改</button> ':'')+
-          (auth(r)&&canDelete?'<button class="btn btn-sm btn-danger" data-drop="'+i+'">刪除</button>':'')+'</article>';
+          '</article>';
       }).join('')||'<p>目前沒有紀錄</p>');
-    const form={loan:loanForm,interest:interestForm,account:accountForm,stock:stockDetail}[k];
     $$('[data-b]',v).forEach(x=>x.onclick=()=>{S.broker=x.dataset.b;renderView();});
-    $$('[data-create]',v).forEach(x=>x.onclick=()=>({new:form,buy:buyForm,cash:cashForm,sell:sellForm})[x.dataset.create]());
-    $$('[data-editrow]',v).forEach(x=>x.onclick=()=>{form(rows[x.dataset.editrow]);$('#del')?.remove();});
-    $$('[data-drop]',v).forEach(x=>x.onclick=()=>{
-      const r=rows[x.dataset.drop];
-      confirmDelete('確定刪除 '+(r.date||r.buyDate)+' '+(r.name||memberPages[k][0])+' '+money(stock?r.buyAmount:r.amount)+'？'+(k==='interest'?'將同步刪除放貸扣款。':''),'delete'+k[0].toUpperCase()+k.slice(1),[r.id]);
-    });
   }
 
   function openSettings() {
