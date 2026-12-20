@@ -48,7 +48,7 @@ var Calc = (function () {
         closedCount++;
         realizedSellTotal += sell;
       } else if (r.status === '資金') {
-        if (buy < 0) cashOut += -buy;
+        if (buy < 0 || r.method==='撥款沖銷') cashOut += -buy;
       }
     });
     return {
@@ -72,7 +72,7 @@ var Calc = (function () {
         return;
       }
       if (r.status === '資金') {
-        if (buy > 0) inflows.push({ id: r.id, date: r.buyDate, amount: buy });
+        if (buy > 0 && r.method!=='撥款沖銷') inflows.push({ id: r.id, date: r.buyDate, amount: buy });
       } else if ((r.status === '持有中' || r.status === '已出場') && buy < 0) {
         totalOut += -buy;
       }
@@ -255,7 +255,7 @@ var Calc = (function () {
       if (r.kind === '股票' && r.buyDate) get(monthKey(r.buyDate)).buy += -num(r.buyAmount);
       if (r.kind === '資金' && r.buyDate) {
         var a = num(r.buyAmount);
-        if (a > 0) get(monthKey(r.buyDate)).cashIn += a; else get(monthKey(r.buyDate)).cashOut += -a;
+        if (a > 0 && r.method!=='撥款沖銷') get(monthKey(r.buyDate)).cashIn += a; else get(monthKey(r.buyDate)).cashOut += -a;
       }
       if (r.kind === '股票' && r.buyDate && (num(r.fee) || num(r.tax))) {
         var y = get(monthKey(r.sellDate || r.buyDate));
