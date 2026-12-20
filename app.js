@@ -588,12 +588,15 @@
   }
   function fundPay(r){
     const max=r.amount-r.paid;
-    const sources=[['','請選擇扣款帳戶'],['loan','放貸帳戶'],...brokers().map(b=>[b.id,b.name+'（證券）'])];
+    const q=eligibility();
+    const sources=[['','請選擇扣款帳戶'],...q.accounts.map(a=>[a.id,a.name+' · 今日可撥 '+money(a.available)])];
     openSheet('登記實際撥款','<form><p>'+esc(r.day)+' · '+esc(r.purpose||'未填用途')+' · 尚需 '+money(max)+'</p>'+
       Sel('資金來源','source',sources,'','required')+F('實際撥款日期','day','date',today(),'required max="'+today()+'"')+
       F('本次金額（元）','amount','number',max,'required min="1" step="1" max="'+max+'"')+
-      '<p class="hint">只記錄已完成的匯款。自動扣來源並登記勤洋營運資金，請勿另行重複記帳。確認後不能單獨修改連動帳目。</p>'+
+      '<p class="hint">跨戶請分次登記。只記錄已完成的匯款。自動扣來源並登記勤洋營運資金，請勿另行重複記帳。確認後不能單獨修改連動帳目。</p>'+
       '<button type="submit" class="btn btn-primary btn-block">確認已撥款</button></form>',b=>onSubmit(b,d=>{
+        const limit=Math.min(q.by.get(d.source).available,eligibility(d.day).by.get(d.source).available);
+        if(Number(d.amount)>limit)return toast('超出可撥款金額，當日及目前可用上限 '+money(limit)+' 元，請核對交割與轉帳。',true);
         const src=sources.find(x=>x[0]===d.source);
         if(src&&d.source&&confirm(d.day+' 已從'+src[1]+'撥款 '+money(d.amount)+' 元？僅記帳，不會轉帳。'))return fundWrite('pay',{...d,amount:Number(d.amount),id:r.id,rev:r.rev});
       }));
@@ -663,25 +666,114 @@
     }
     return new Date(ms).toISOString().slice(0,10);
   }
-  function outlook(d,plan){
-    const now=today(), events=[],accounts=[],pending=S.data.funds.rows.some(r=>r.pending);
-    let cash=d.loanBalance;
-    d.brokers.forEach(b=>{
-      const sales=S.data.stocks.filter(r=>r.broker===b.id&&r.status==='已出場'&&n(r.sellAmount)>0)
-        .map(r=>({day:settleDay(r.sellDate),amount:n(r.sellAmount)})).filter(x=>!x.day||x.day>now)
-        .sort((a,b)=>a.day.localeCompare(b.day));
-      const hold=sales.reduce((v,x)=>v+x.amount,0);
-      let waiting=Math.min(hold,b.transferableCash);
-      const available=b.transferableCash-waiting+Math.min(0,b.availableCash);
-      cash+=available;
-      accounts.push({name:b.name,available,hold,book:b.availableCash});
-      // 晚交割的款項優先占用可轉出額度，避免重複加回。
-      for(const x of sales.slice().reverse()){
-        const amount=Math.min(x.amount,waiting);
-        if(amount&&x.day)events.push({day:x.day,label:b.name+' 預估交割可轉出',amount});
-        waiting-=amount;
+  // 只重算管理者畫面。連動的兩列當成同一次轉帳，交割按台北日期入帳。
+  function eligibility(now=today()){
+    const accounts=[{id:'loan',name:'放貸帳戶'},...brokers().map(({id,name})=>({id,name}))];
+    const by=new Map(accounts.map(a=>[a.id,Object.assign(a,{locked:0,free:0,hold:0})]));
+    const bank=by.get('loan'), queue=[], log=[], events=[], issues=new Set();
+    const loans=S.data.loans||[], links=new Map(loans.map(r=>[r.id,r])), paired=new Set();
+    const principal=Math.max(0,n(settings().loanPrincipal));
+    let used=0;
+    function add(day,rank,run){
+      if(!day||!Number.isFinite(Date.parse(day)))issues.add('日期不完整，請核對原始紀錄');
+      else if(day<=now)queue.push({day,rank,run});
+    }
+    function take(a,v,lockedFirst){
+      const locked=Math.min(a.locked,lockedFirst?v:Math.max(0,v-Math.max(0,a.free)));
+      a.locked-=locked;
+      a.free-=v-locked;
+      if(a.free<0)issues.add(a.name+' 曾有資金不足，請核對交割日及轉帳順序');
+      return locked;
+    }
+    for(const r of S.data.stocks){
+      if(r.kind==='融資還款')continue;
+      const a=by.get(r.broker),v=n(r.buyAmount),day=r.buyDate;
+      if(!a){issues.add('有交易找不到證券戶');continue;}
+      if(r.kind==='股票'){
+        add(day,3,()=>{
+          const cost=Math.max(0,-v), locked=take(a,cost,true);
+          used+=locked;
+          log.push([day,a.name+' 買進 '+(r.name||'')+' · 計入進度',locked]);
+        });
+        if(r.status==='已出場'&&!r.sellDate)issues.add('賣出日期待核對');
+        if(r.status==='已出場'&&r.sellDate<=now){
+          const due=settleDay(r.sellDate),amount=n(r.sellAmount);
+          if(!due){issues.add('賣出日期待核對');continue;}
+          if(due>now&&amount>0){
+            a.hold+=amount;
+            events.push({day:due,label:a.name+' 預估交割',amount,account:a});
+          }else add(amount<0?r.sellDate:due,0,()=>{
+            a.free+=amount;
+            log.push([due,a.name+' '+(r.name||'')+' 賣出淨額',amount]);
+          });
+        }
+        continue;
       }
-    });
+      const l=r.linkType==='loan'&&r.linkId&&links.get(r.linkId),fee=Math.abs(n(r.fee));
+      if(l&&!paired.has(l)&&l.date===day&&n(l.amount)===-v-fee&&(!l.srcId||l.srcId===r.id)){
+        paired.add(l);
+        add(day,2,()=>{
+          const [from,to]=v>0?[bank,a]:[a,bank],amount=Math.abs(v);
+          // 缺少來源的差額不能在目的戶變成可撥款。
+          const shortage=Math.max(0,amount-from.locked-Math.max(0,from.free));
+          const locked=take(from,amount,v>0)+shortage;
+          to.locked+=locked;
+          to.free+=amount-locked;
+          if(fee)take(bank,fee,false);
+          log.push([day,from.name+' → '+to.name+' · 自由資金',amount-locked]);
+        });
+      }else{
+        if(r.linkType==='loan')issues.add('放貸連動資料不符，請核對轉帳');
+        if(v<0&&r.linkType!=='account')issues.add('未連動轉出先扣自由資金，請核對用途');
+        if(v>0&&r.method!=='撥款沖銷')issues.add('未連動的證券入帳暫列限投資');
+        add(day,r.method==='撥款沖銷'?4:v>0?1:4,()=>{
+          if(v>0&&r.method!=='撥款沖銷')a.locked+=v;
+          else if(v<0&&r.linkType!=='account')take(a,-v,false);
+          else a.free+=v;
+          log.push([day,a.name+' '+(r.method||r.name||'資金異動')+(v>0&&r.method!=='撥款沖銷'?' · 限投資':''),v]);
+        });
+      }
+    }
+    for(const l of loans){
+      if(paired.has(l))continue;
+      const v=n(l.amount);
+      if(l.srcType==='stock')issues.add('放貸紀錄缺少對應證券交易');
+      add(l.date,l.srcType==='fund'?4:v>0?1:4,()=>{
+        if(l.srcType==='fund')bank.free+=v;
+        else if(v>0)bank.locked+=v;
+        else take(bank,-v,false);
+        log.push([l.date,'放貸 '+(l.note||'資金異動')+(v>0&&l.srcType!=='fund'?' · 限投資':''),v]);
+      });
+    }
+    queue.sort((a,b)=>a.day.localeCompare(b.day)||a.rank-b.rank).forEach(x=>x.run());
+    let cash=0;
+    for(const a of accounts){
+      a.book=a.locked+a.free+a.hold;
+      a.available=Math.max(0,a.free);
+      a.buy=Math.max(0,a.book-a.hold);
+      if(a.free<0)issues.add(a.name+' 有未核對的支出 '+money(-a.free)+' 元');
+      cash+=a.available;
+    }
+    const deficit=new Map(accounts.map(a=>[a,Math.max(0,-a.free)]));
+    for(const x of events.sort((a,b)=>a.day.localeCompare(b.day))){
+      const offset=Math.min(x.amount,deficit.get(x.account));
+      deficit.set(x.account,deficit.get(x.account)-offset);
+      x.amount-=offset;
+    }
+    if(principal&&used>principal)issues.add('累計買進超過設定額度，請核對未連動入帳');
+    return {by,accounts,cash,events:events.filter(x=>x.amount),principal,used,log,issues:[...issues]};
+  }
+  function progressPanel(q){
+    const total=q.principal,done=Math.min(total,q.used);
+    return '<section class="card"><b>貸款資金使用進度 · 全部證券戶</b>'+
+      (total?'<progress style="width:100%" max="'+total+'" value="'+done+'"></progress><div class="kv">已買進 '+money(done)+' / '+money(total)+'<b>'+Math.floor(done*100/total)+'%</b></div>尚需買進 '+money(total-done):'<p>請至設定填寫放款額度</p>')+
+      '<p class="hint">只計限投資資金的首次買進。交割採 T+2，僅排除週末，撥款前請確認實際入帳。</p>'+
+      q.issues.map(s=>'<div class="warn-box">'+esc(s)+'</div>').join('')+
+      '<details><summary>資金資格明細</summary><p class="hint">同日先計交割及入帳，依登記順序調度，再買股及撥款。轉入證券優先用限投資款，還回放貸優先用自由款。放貸一般入帳列限投資，利息與手續費優先扣自由款。</p>'+
+      q.log.reverse().map(([day,label,v])=>'<div class="kv"><span>'+esc(day)+'<br>'+esc(label)+'</span><b>'+money(v)+'</b></div>').join('')+'</details></section>';
+  }
+  function outlook(d,plan){
+    const now=today(),q=eligibility(now),{cash,events}=q,pending=S.data.funds.rows.some(r=>r.pending);
     for(const r of fundRows().filter(fundOpen))events.push({day:r.day,label:r.purpose||'勤洋用款',amount:r.paid-r.amount});
     if(plan.configured&&!plan.paidThisPeriod)events.push({day:plan.nextPayDate,label:'下一期預估利息',amount:-plan.estimate});
     events.sort((a,b)=>a.day.localeCompare(b.day)||a.amount-b.amount);
@@ -691,19 +783,21 @@
       if(balance<0&&!first)first=x;
       if(Date.parse(x.day)-Date.parse(now)<=30*86400000)month=balance;
     }
-    return {accounts,cash,events,first,month,pending};
+    return {...q,first,month,pending};
   }
   function homePanel(d,plan,ps){
     if(!S.data.funds)return '';
     const o=outlook(d,plan),f=o.first;
     const next=o.events.find(x=>x.amount<0);
-    return '<section class="card horizon"><div class="hero-line">目前估計可調度 <button class="link" id="calendar">資金行事曆 ›</button></div>'+
+    return '<section class="card horizon"><div class="hero-line">勤洋可撥款金額（估） <button class="link" id="calendar">資金行事曆 ›</button></div>'+
       (o.pending?'<h2>撥款帳務待補齊</h2><p>請先到用款頁核對，再查看預估。</p>':
-      '<strong>NT$ '+money(o.cash)+'</strong><div class="hero-line">30 天後預估餘額 <b>'+money(o.month)+'</b></div>'+
+      '<strong>NT$ '+money(o.cash)+'</strong>'+
+      o.accounts.map(a=>'<div class="hero-line"><span>'+esc(a.name)+'</span><b>'+money(a.available)+'</b></div><div style="font-size:13px">限投資 '+money(a.locked)+(a.hold?' · 待交割 '+money(a.hold):'')+'</div>').join('')+
+      '<div class="hero-line">30 天後預估餘額 <b>'+money(o.month)+'</b></div>'+
       (o.cash<0||f?'<div class="shortfall">'+(o.cash<0?'目前':esc(f.day))+' 預估缺口 '+money(o.cash<0?-o.cash:-f.balance)+' 元</div>':'')+
       (next?'<div class="next">'+esc(next.day)+' · '+esc(next.label)+' · '+money(-next.amount)+'</div>':''))+
       d.brokers.map(b=>{const t=marginBook(b.id);return t.loans.length?'<div class="hero-line">'+esc(b.name)+' 維持率 <b>'+(t.ratio===null?'待核對':t.ratio.toFixed(2)+'%'+(t.ratio<threshold()?' ⚠':''))+'</b></div>':'';}).join('')+
-      '<div class="hero-line">累計可分潤淨利 <b>'+money(ps.netProfit,true)+'</b></div></section>'+
+      '<div class="hero-line">累計可分潤淨利 <b>'+money(ps.netProfit,true)+'</b></div></section>'+progressPanel(o)+
       '<div class="card" style="display:flex;justify-content:space-around;text-align:center">'+[3,7,30].map(days=>{
         const due=fundRows().filter(r=>fundOpen(r)&&Date.parse(r.day)-Date.parse(today())<=days*86400000).reduce((a,r)=>a+r.amount-r.paid,0);
         return '<div><div class="sub">'+days+' 天內待撥</div><b>'+money(due)+'</b></div>';
@@ -714,8 +808,8 @@
     if(!S.data.funds)return toast('請先同步新版資料',true);
     const d=Calc.dashboard(S.data),p=Calc.interestPlan(S.data,settings(),today()),o=outlook(d,p);
     if(o.pending){switchTab('fund');return;}
-    openSheet('資金行事曆','<div class="card"><div class="kv">放貸餘額 <b>'+money(d.loanBalance)+'</b></div>'+
-      o.accounts.map(a=>'<div class="kv">'+esc(a.name)+' 可調度 <b>'+money(a.available)+'</b></div><div class="hint">帳面 '+money(a.book)+' · 待交割賣款 '+money(a.hold)+'</div>').join('')+
+    openSheet('資金行事曆','<div class="card"><div class="kv">放貸帳面（含限投資） <b>'+money(d.loanBalance)+'</b></div>'+
+      o.accounts.map(a=>'<div class="kv">'+esc(a.name)+' 可撥款 <b>'+money(a.available)+'</b></div><div class="hint">帳面 '+money(a.book)+' · 待交割賣款 '+money(a.hold)+'</div>').join('')+
       '<div class="kv">目前合計 <b>'+money(o.cash)+'</b></div></div>'+
       '<p class="hint">依已登記用款、下一期利息及可轉出額度估算。賣款採 T+2，僅排除週末，未計休市日。同日先扣款再計入交割，請以實際入帳為準。</p>'+
       (o.events.map(x=>'<div class="card"><div class="sub">'+esc(x.day)+(x.day<today()?' · 已逾期':'')+'</div><div class="kv">'+esc(x.label)+'<b>'+money(x.amount,true)+'</b></div><div class="'+(x.balance<0?'warn-text':'hint')+'">預估餘額 '+money(x.balance)+'</div></div>').join('')||'<p>目前沒有預定收支</p>'));
@@ -798,7 +892,7 @@
   }
 
   function viewDashboard(v) {
-    var D = S.data, d = Calc.dashboard(D), set = settings();
+    var D = S.data, d = Calc.dashboard(D), set = settings(), rights=eligibility();
     var ps = Calc.profitShare(D, set.profitShareMine);
     var plan = Calc.interestPlan(D, set, today());
     var alerts = marginAlerts();
@@ -818,13 +912,13 @@
       stat('持股淨市值', money(d.totalNetMarketValue), '', unpriced ? unpriced + ' 筆沒有股價，未計入' : '市值扣除融資金額') +
       stat('未實現損益', money(d.totalUnrealized, true), tone(d.totalUnrealized), d.totalOpenCost ? '持有成本 ' + money(d.totalOpenCost) : '') +
       stat('已實現損益', money(d.totalRealizedPnl, true), tone(d.totalRealizedPnl)) +
-      stat('證券帳戶現金', money(d.totalCash), d.totalCash < 0 ? 'warn-text' : '', '可再投資餘額合計') +
+      stat('可買股金額', money(rights.accounts.slice(1).reduce((v,a)=>v+a.buy,0)), '', '全部證券戶，未含待交割款') +
       '</div>';
 
     html += d.brokers.map(function (b) {
       return '<div class="list-item" data-broker="' + esc(b.id) + '"><div class="row"><div class="main">' + esc(b.name) +
         '<span class="badge">持有 ' + b.openCount + ' 筆</span></div><div class="amount ' + tone(b.unrealized) + '">' + money(b.unrealized, true) + '</div></div>' +
-        '<div class="sub">可轉出 ' + money(b.transferableCash) + ' · 可再投資 <span class="' + (b.availableCash < 0 ? 'warn-text' : '') + '">' + money(b.availableCash) + '</span> · 已實現 ' + money(b.realizedPnl, true) + '</div></div>';
+        '<div class="sub">可撥給勤洋 ' + money(rights.by.get(b.id).available) + ' · 可買股 <span class="' + (b.availableCash < 0 ? 'warn-text' : '') + '">' + money(rights.by.get(b.id).buy) + '</span> · 已實現 ' + money(b.realizedPnl, true) + '</div></div>';
     }).join('');
     var pt = latestPriceTime();
     html += '<div class="hint" style="margin:2px 4px 0">股價時間：' + (pt || '尚未取得') + '　<button type="button" class="card-title link" id="dash-prices" style="display:inline">更新股價</button></div>';
@@ -1014,7 +1108,7 @@
   function loanTermsForm() {
     var s = settings();
     openSheet('放款條件', '<form>' +
-      F('放款額度', 'loanPrincipal', 'number', s.loanPrincipal || '', 'min="0"', '銀行撥進放貸帳戶的總額（例如彰銀放款 31,601,000）') +
+      F('放款額度', 'loanPrincipal', 'number', s.loanPrincipal || '', 'min="0"', '銀行撥進放貸帳戶的總額') +
       F('年利率（%）', 'loanRate', 'number', s.loanRate || '', 'min="0" step="any"', '例如 2.9 代表年利率 2.9%，可輸入到小數點後 4 位') +
       F('每月繳息日', 'loanPayDay', 'number', s.loanPayDay || 20, 'min="1" max="31" step="1"', '月底沒有這一天時，用該月最後一天') +
       Sel('計息方式', 'loanMethod', [['drawn', '動用多少計多少（按日計息）'], ['daily', '整筆額度按日計息'], ['monthly', '整筆額度按月計息']], s.loanMethod || 'drawn') +
@@ -1101,7 +1195,7 @@
     if (!brokers().length) { v.innerHTML = '<div class="empty-hint">還沒有證券帳戶，請到設定新增</div>'; return; }
     var rows = brokerRows();
     var s = Calc.brokerSummary(rows);
-    var bp = Calc.batchProgress(rows);
+    var bp = Calc.batchProgress(rows), q=eligibility(), a=q.by.get(S.broker);
     var open = rows.filter(function (r) { return r.kind === '股票' && r.status === '持有中'; });
     var mv = 0, unreal = 0, unpriced = 0;
     open.forEach(function (r) {
@@ -1112,13 +1206,13 @@
       return '<button type="button" class="chip' + (b.id === S.broker ? ' active' : '') + '" data-b="' + esc(b.id) + '">' + esc(b.name) + '</button>';
     }).join('') + '<button type="button" class="chip" id="broker-manage">＋ 帳戶</button></div>';
     html += '<div class="stat-grid">' +
-      stat('目前可轉出金額', money(s.transferableCash), '', '已實現賣出收回 − 已轉出') +
-      stat('可再投資餘額', money(s.availableCash), s.availableCash < 0 ? 'warn-text' : '', '帳戶現金') +
+      stat('可撥給勤洋（估）', money(a.available), '', '待交割 '+money(a.hold)) +
+      stat('可買股金額', money(a.buy), '', '含限投資 '+money(a.locked)) +
       stat('持股淨市值', money(mv), '', unpriced ? unpriced + ' 筆沒有股價' : '市值扣除融資') +
       stat('未實現損益', money(unreal, true), tone(unreal), '已實現 ' + money(s.realizedPnl, true)) + '</div>';
     html += marginCard(marginBook(S.broker));
-    if (s.availableCash < 0) html += '<div class="warn-box">⚠ 可再投資餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
-    html += '<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">轉入資金使用進度' +
+    if (s.availableCash < 0) html += '<div class="warn-box">⚠ 帳面餘額是負的，代表已經超買 ' + money(-s.availableCash) + '，需要從貸款帳戶轉錢進來補足。</div>';
+    html += progressPanel(q)+'<details class="card"' + (bp.overDeployed > 0 ? ' open' : '') + '><summary class="card-title" style="margin:0;cursor:pointer">本戶轉入批次（含再投入）' +
       '<span class="hint">剩 ' + money(bp.totalRemaining) + (bp.overDeployed > 0 ? '・超買 ' + money(bp.overDeployed) : '') + '</span></summary><div style="margin-top:12px">' + batchHtml(bp) + '</div></details>';
     html += '<div class="seg"><button type="button" data-view="open" class="' + (S.stockView === 'open' ? 'active' : '') + '">持有中（' + open.length + '）</button>' +
       '<button type="button" data-view="history" class="' + (S.stockView === 'history' ? 'active' : '') + '">進出紀錄</button></div><div id="stock-list"></div>';
@@ -1383,6 +1477,7 @@
         var data = { broker: r ? r.broker : S.broker, name: o.name, date: o.date, note: o.note,
           amount: (o.dir === 'out' ? -1 : 1) * Math.abs(Number(o.amount)), syncTo: o.syncTo,
           fee: o.syncTo === 'loan' ? o.fee : '' };
+        if(!r&&data.amount<0&&data.syncTo==='account'&&-data.amount>Math.min(eligibility(data.date).by.get(data.broker).available,eligibility().by.get(data.broker).available))return toast('超出可撥款金額，請先核對交割與資金來源',true);
         return r ? write('updateCash', [r.id, data], '已儲存') : write('addCash', [data], '已新增');
       });
       if (r) $('#del', b).addEventListener('click', function () {
@@ -1393,7 +1488,7 @@
 
   function repayForm() {
     var lots = brokerRows().filter(function (r) { return r.kind === '股票' && r.status === '持有中' && r.method === '融資'; });
-    openSheet(brokerName(S.broker) + '：融資補繳還款', '<form><div class="hint" style="margin-bottom:10px">補繳後券商直接拿去還一部分融資時使用。會記一筆轉入、一筆轉出互相抵銷，不影響可轉出／可再投資餘額，但會扣「轉入資金使用進度」的額度。</div>' +
+    openSheet(brokerName(S.broker) + '：融資補繳還款', '<form><div class="hint" style="margin-bottom:10px">補繳後券商直接拿去還一部分融資時使用。會記一筆轉入、一筆轉出互相抵銷，不影響可轉出／可再投資餘額，但會扣「本戶轉入批次（含再投入）」的額度。</div>' +
       Sel('連結到哪一檔持股（選填）', 'stockId', [['', '不連結']].concat(lots.map(function (r) {
         return [r.id, r.name + '・' + tradeDay(r.buyDate) + '・' + qtyText(r) + (r.marginAmount ? '・融資 ' + money(r.marginAmount) : '')];
       })), '', '', '連結後金額會加進該持股的「累計已追加投入成本」，賣出時算進成本（原始買進金額不變）。') +
