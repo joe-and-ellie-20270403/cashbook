@@ -295,6 +295,34 @@
   // ========================= 主畫面 =========================
   var root = document.getElementById('app');
 
+  function glyph(key){
+    const paths={
+      dashboard:'M3 10 12 3l9 7v11h-6v-7H9v7H3Z',
+      stock:'M3 3v18h18M6 15l5-6 4 3 6-8',
+      quick:'M5 12h14M12 5v14',more:'M4 6h16M4 12h16M4 18h16',
+      fund:'M3 6h18v15H3zM3 10h18M8 3v5M16 3v5M8 15h3',
+      loan:'M2 9l10-6 10 6H2M5 12v6m7-6v6m7-6v6M3 21h18',
+      interest:'M5 19 19 5M10 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M20 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+      account:'M5 3h14v18l-4-2-3 2-3-2-4 2zM9 8h6M9 13h4',
+      report:'M4 20V9h4v11zm6 0V3h4v17zm6 0V6h4v14z',
+      eye:'M2 12Q12-4 22 12Q12 28 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+      sync:'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
+      settings:'M4 7h4m4 0h8M4 17h8m4 0h4M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+      bell:'M4 18h16l-2-4V9a6 6 0 0 0-12 0v5zM10 21h4'
+    };
+    return '<svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[key]+'"/></svg>';
+  }
+  function brand(){
+    return '<span class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#087969"/><path d="M6 19Q11 9 16 14T26 8M6 25Q11 15 16 20T26 14" stroke="#a0f6d9" stroke-width="3" fill="none"/></svg>勤洋金流</span>';
+  }
+  function rail(){
+    if(S.data.guest)return '';
+    return '<aside class="rail">'+brand()+'<button data-route="quick">'+glyph('quick')+'新增紀錄</button>'+
+      ['dashboard','stock','fund','loan','interest','account','report'].map(k=>{
+        const title={dashboard:'資金總覽',stock:'證券管理',fund:'用款管理',loan:'放貸帳戶',interest:'貸款利息',account:'帳目明細',report:'統計報表'}[k];
+        return '<button data-route="'+k+'" class="'+(S.tab===k?'selected':'')+'">'+glyph(k)+title+(k==='fund'?unread():'')+'</button>';
+      }).join('')+'<button data-route="more">'+glyph('more')+'更多功能</button></aside>';
+  }
   function render() {
     if (!S.cfg.url || !S.cfg.token) { renderSetup(); return; }
     if (!S.data) {
@@ -303,12 +331,13 @@
       return;
     }
     if(S.data.guest)S.tab='fund';
-    root.innerHTML = topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
+    root.innerHTML = rail()+topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
       (fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
       '<nav class="bottom-nav">' + (S.data.guest?TABS.filter(t=>t[0]==='fund'):[['dashboard','🏠','首頁'],TABS[4],['quick','＋','新增'],['fund','📅','用款'+unread()],['more','☰','更多']]).map(function (t) {
-        return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + t[1] + '</span>' + t[2] + '</button>';
+        return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + glyph(t[0]) + '</span>' + t[2] + '</button>';
       }).join('') + '</nav>';
     bindTopbar();
+    $$('[data-route]',root).forEach(b=>b.onclick=()=>{const k=b.dataset.route;if(k==='quick'||k==='more')shortcuts(k==='quick');else switchTab(k);});
     $$('.bottom-nav button', root).forEach(function (b) {
       b.addEventListener('click', function () { const k=b.dataset.tab;if(k==='more'||k==='quick')shortcuts(k==='quick');else switchTab(k); });
     });
@@ -319,10 +348,10 @@
   }
 
   function topbarHtml() {
-    return '<header class="topbar"><span class="title">勤洋金流</span>' +
-      (S.data&&!S.data.guest?'<button class="icon-btn" id="privacy" aria-label="隱藏畫面">隱藏</button>':'')+
-      '<button type="button" class="icon-btn" id="btn-refresh" aria-label="重新整理">↻</button>' +
-      '<button type="button" class="icon-btn" id="btn-settings" aria-label="設定">⚙︎</button></header>';
+    return '<header class="topbar"><span class="title">'+brand()+'</span>' +
+      (S.data&&!S.data.guest?'<button class="icon-btn" id="privacy" aria-label="隱藏畫面">'+glyph('eye')+'</button>':'')+
+      '<button type="button" class="icon-btn" id="btn-refresh" aria-label="重新整理">'+glyph('sync')+'</button>' +
+      '<button type="button" class="icon-btn" id="btn-settings" aria-label="設定">'+glyph('settings')+'</button></header>';
   }
   function bindTopbar() {
     if($('#privacy'))$('#privacy').onclick=()=>{
@@ -355,12 +384,14 @@
   function renderView() {
     var v = $('#view');
     if (!v) return;
+    v.dataset.page=S.tab;
+    if(!S.data.guest)$('.topbar .title').dataset.title=({dashboard:"資金總覽",stock:"證券管理",fund:"用款管理",loan:"放貸帳戶",account:"帳目明細",interest:"貸款利息",report:"統計報表"})[S.tab]||"勤洋金流";
     ({ fund:viewFunds, dashboard: viewDashboard, loan: viewLoan, interest: viewInterest, account: viewAccount, stock: viewStock, report: viewReport }[S.tab] || viewDashboard)(v);
   }
 
   // ========================= 第一次設定 =========================
   function renderSetup() {
-    root.innerHTML = '<div class="setup"><h1>勤洋金流</h1><p class="hint">第一次使用，請輸入 Apps Script 部署後的「網頁應用程式網址」與「存取金鑰」。這兩個值只會存在這支手機上。</p>' +
+    root.innerHTML = '<div class="setup"><h1>'+brand()+'</h1><p class="hint">第一次使用，請輸入 Apps Script 部署後的「網頁應用程式網址」與「存取金鑰」。這兩個值只會存在這台裝置上。</p>' +
       '<form class="card" id="setup-form">' +
       F('API 網址', 'url', 'url', S.cfg.url, 'required placeholder="https://script.google.com/macros/s/…/exec"') +
       F('存取金鑰', 'token', 'password', '', 'required autocomplete="off"') +
@@ -629,10 +660,10 @@
   function viewFunds(v){
     if(!S.data.funds){v.innerHTML='<div class="card">請連線並重新同步用款資料。</div>';return;}
     const rows=fundRows(),guest=S.data.guest;
-    v.innerHTML='<div class="card-title">'+(guest?'我的用款申請':'勤洋用款管理')+'<button class="chip" id="inbox">🔔 通知中心'+(guest?'':unread())+'</button></div>'+
+    v.innerHTML='<div class="card-title">'+(guest?'我的用款申請':'勤洋用款管理')+'<button class="chip" id="inbox">'+glyph('bell')+' 通知中心'+(guest?'':unread())+'</button></div>'+
       fundSummary()+'<button class="btn btn-primary btn-block" id="request">＋ 新增用款需求</button>'+
       (guest?'':'<button class="btn btn-block" id="prefs">提醒與申請者權限 · '+(S.data.funds.enabled?'已開放':'尚未開放')+'</button>')+
-      rows.map((r,i)=>{
+      '<div class="requests">'+rows.map((r,i)=>{
         const state=r.cancelled?'已取消':r.pending?'帳務待補齊':r.paid===r.amount?'已完成':r.paid?'部分撥款':'待撥款';
         return '<div class="card fund-entry" style="margin-top:12px;overflow-wrap:anywhere"><div class="card-title">'+esc(r.day)+'<span class="badge">'+state+'</span></div>'+
           '<b>'+esc(r.purpose||'未填用途')+' · '+money(r.amount)+'</b>'+(r.byGuest&&!guest?' · 申請者登記':'')+
@@ -643,7 +674,7 @@
           (r.pending?'<button class="btn" data-f="resume">補齊連動帳務 '+money(r.pending.amount)+'</button>':fundOpen(r)?
           (!r.paid?'<button class="chip" data-f="edit">修改</button> <button class="chip" data-f="cancel">取消需求</button> ':'')+
           (guest?'':'<button class="chip" data-f="pay">登記撥款</button>'):'')+'</div>';
-      }).join('');
+      }).join('')+'</div>';
     $('#request',v).onclick=()=>fundForm();
     $('#inbox',v).onclick=fundCenter;
     if(!guest)$('#prefs',v).onclick=fundSettings;
@@ -765,7 +796,7 @@
   }
   function progressPanel(q){
     const total=q.principal,done=Math.min(total,q.used);
-    return '<section class="card"><b>貸款資金使用進度 · 全部證券戶</b>'+
+    return '<section class="card progress-card"><b>貸款資金使用進度 · 全部證券戶</b>'+
       (total?'<progress style="width:100%" max="'+total+'" value="'+done+'"></progress><div class="kv">已買進 '+money(done)+' / '+money(total)+'<b>'+Math.floor(done*100/total)+'%</b></div>尚需買進 '+money(total-done):'<p>請至設定填寫放款額度</p>')+
       '<p class="hint">只計限投資資金的首次買進。交割採 T+2，僅排除週末，撥款前請確認實際入帳。</p>'+
       q.issues.map(s=>'<div class="warn-box">'+esc(s)+'</div>').join('')+
@@ -788,21 +819,27 @@
   function homePanel(d,plan,ps){
     if(!S.data.funds)return '';
     const o=outlook(d,plan),f=o.first;
-    const next=o.events.find(x=>x.amount<0);
-    return '<section class="card horizon"><div class="hero-line">勤洋可撥款金額（估） <button class="link" id="calendar">資金行事曆 ›</button></div>'+
+    const dueEvents=o.events.filter(x=>x.amount<0).slice(0,3);
+    const waves='<svg class="waves" aria-hidden="true" viewBox="0 0 400 180" preserveAspectRatio="none">'+
+      Array.from({length:22},(_,i)=>'<path d="M0 '+(182+i*3)+' C190 '+(170-i*5)+' 242 '+(260-i*3)+' 410 '+(12+i*6)+'"/>').join('')+'</svg>';
+    return '<div class="overview"><div><section class="card horizon">'+waves+
+      '<div class="hero-line">勤洋可撥款金額（估）<button class="link" id="calendar">'+glyph('fund')+'行事曆</button></div>'+
       (o.pending?'<h2>撥款帳務待補齊</h2><p>請先到用款頁核對，再查看預估。</p>':
-      '<strong>NT$ '+money(o.cash)+'</strong>'+
-      o.accounts.map(a=>'<div class="hero-line"><span>'+esc(a.name)+'</span><b>'+money(a.available)+'</b></div><div style="font-size:13px">限投資 '+money(a.locked)+(a.hold?' · 待交割 '+money(a.hold):'')+'</div>').join('')+
+      '<strong><small>NT$</small> '+money(o.cash)+'</strong>'+
       '<div class="hero-line">30 天後預估餘額 <b>'+money(o.month)+'</b></div>'+
-      (o.cash<0||f?'<div class="shortfall">'+(o.cash<0?'目前':esc(f.day))+' 預估缺口 '+money(o.cash<0?-o.cash:-f.balance)+' 元</div>':'')+
-      (next?'<div class="next">'+esc(next.day)+' · '+esc(next.label)+' · '+money(-next.amount)+'</div>':''))+
-      d.brokers.map(b=>{const t=marginBook(b.id);return t.loans.length?'<div class="hero-line">'+esc(b.name)+' 維持率 <b>'+(t.ratio===null?'待核對':t.ratio.toFixed(2)+'%'+(t.ratio<threshold()?' ⚠':''))+'</b></div>':'';}).join('')+
-      '<div class="hero-line">累計可分潤淨利 <b>'+money(ps.netProfit,true)+'</b></div></section>'+progressPanel(o)+
-      '<div class="card" style="display:flex;justify-content:space-around;text-align:center">'+[3,7,30].map(days=>{
+      (o.cash<0||f?'<div class="shortfall">'+(o.cash<0?'目前':esc(f.day))+' 預估缺口 '+money(o.cash<0?-o.cash:-f.balance)+' 元</div>':''))+
+      '</section><section class="card balances"><h2>帳戶分布 <small>可撥款金額</small></h2>'+
+      (o.pending?'<p>等待核對</p>':o.accounts.map(a=>'<div class="balance"><span>'+esc(a.name)+'</span><b>'+money(a.available)+'</b><small>限投資 '+money(a.locked)+(a.hold?' · 待交割 '+money(a.hold):'')+'</small></div>').join(''))+
+      '</section></div><div><section class="card schedule"><h2>近期用款 <button id="go-fund">用款與撥款 ›</button></h2>'+
+      '<div class="periods">'+[3,7,30].map(days=>{
         const due=fundRows().filter(r=>fundOpen(r)&&Date.parse(r.day)-Date.parse(today())<=days*86400000).reduce((a,r)=>a+r.amount-r.paid,0);
-        return '<div><div class="sub">'+days+' 天內待撥</div><b>'+money(due)+'</b></div>';
+        return '<div><small>'+days+' 天內待撥</small><b>'+money(due)+'</b></div>';
       }).join('')+'</div>'+
-      '<div class="tools"><button id="go-fund">用款與撥款</button><button id="efficiency">貸款成本</button><button id="notify">通知中心'+unread()+'</button></div>';
+      (o.pending?'':dueEvents.map(x=>'<div class="deadline"><time>'+esc(x.day)+'</time><span>'+esc(x.label)+'</span><b>'+money(-x.amount)+'</b></div>').join('')||'<p class="hint">目前沒有待撥款或預計繳息的項目</p>')+
+      '<div class="tools"><button id="efficiency">'+glyph('interest')+'貸款成本</button><button id="notify">'+glyph('bell')+'通知中心'+unread()+'</button></div></section>'+
+      progressPanel(o)+'</div></div><div class="card profits">'+
+      d.brokers.map(b=>{const t=marginBook(b.id);return t.loans.length?'<div class="kv">'+esc(b.name)+' 維持率 <b>'+(t.ratio===null?'待核對':t.ratio.toFixed(2)+'%'+(t.ratio<threshold()?' ⚠':''))+'</b></div>':'';}).join('')+
+      '<div class="kv">累計可分潤淨利 <b>'+money(ps.netProfit,true)+'</b></div></div>';
   }
   function calendarView(){
     if(!S.data.funds)return toast('請先同步新版資料',true);
@@ -1779,7 +1816,7 @@
     openSheet('連線設定', '<form>' + F('API 網址', 'url', 'url', S.cfg.url, 'required') +
       F('存取金鑰', 'token', 'password', '', 'autocomplete="off" placeholder="不改就留空"') +
       '<button class="btn btn-primary btn-block" type="submit">儲存並重新連線</button>' +
-      '<button type="button" class="btn btn-danger btn-block" id="logout" style="margin-top:8px">清除這支手機上的設定與資料</button></form>', function (b) {
+      '<button type="button" class="btn btn-danger btn-block" id="logout" style="margin-top:8px">清除這台裝置上的設定與資料</button></form>', function (b) {
       onSubmit(b, function (o) {
         if(o.url!==S.cfg.url&&!o.token)return toast('變更網址時請重新輸入金鑰',true);
         localStorage.removeItem(LS.cache);
@@ -1792,7 +1829,7 @@
         render();return refresh(true);
       });
       $('#logout', b).addEventListener('click', function () {
-        if (!window.confirm('會清除這支手機上的 API 網址、金鑰與快取資料（Google Sheet 上的資料不受影響），確定？')) return;
+        if (!window.confirm('會清除這台裝置上的 API 網址、金鑰與快取資料（Google Sheet 上的資料不受影響），確定？')) return;
         [LS.url, LS.token, LS.cache, LS.stocks, 'qy_tab','qy_seen_owner','qy_seen_guest'].forEach(function (k) { localStorage.removeItem(k); });
         location.reload();
       });
