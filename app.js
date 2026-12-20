@@ -83,7 +83,11 @@
   }
 
   function setData(data) {
-    if(data.guest){S.tab='fund';localStorage.removeItem(LS.cache);}
+    if(data.guest){
+      if(S.data?.member?.rev!==data.member?.rev)closeSheet();
+      if(!S.data?.guest)S.tab='fund';
+      localStorage.removeItem(LS.cache);
+    }
     S.data = data;
     S.syncedAt = new Date();
     S.offline = false;
@@ -330,11 +334,12 @@
       bindTopbar();
       return;
     }
-    if(S.data.guest)S.tab='fund';
+    const shared=S.data.guest?memberTabs(S.data):[];
+    if(S.data.guest&&!shared.some(t=>t[0]===S.tab))S.tab=shared[0]?.[0]||'closed';
     root.innerHTML = rail()+topbarHtml() + '<div class="status-line" id="status-line"></div><main class="view" id="view"></main>' +
-      (S.tab!=='stock' && fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
-      '<nav class="bottom-nav">' + (S.data.guest?TABS.filter(t=>t[0]==='fund'):[['dashboard','🏠','首頁'],TABS[4],['quick','＋','新增'],['fund','📅','用款'+unread()],['more','☰','更多']]).map(function (t) {
-        return '<button type="button" data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + glyph(t[0]) + '</span>' + t[2] + '</button>';
+      (!S.data.guest && S.tab!=='stock' && fabFor(S.tab) ? '<button type="button" class="fab" id="fab" aria-label="新增">＋</button>' : '') +
+      '<nav class="bottom-nav"'+(S.data.guest?' style="overflow-x:auto"':'')+'>' + (S.data.guest?shared:[['dashboard','🏠','首頁'],TABS[4],['quick','＋','新增'],['fund','📅','用款'+unread()],['more','☰','更多']]).map(function (t) {
+        return '<button type="button" '+(S.data.guest?'style="min-width:68px" ':'')+'data-tab="' + t[0] + '" class="' + (S.tab === t[0] ? 'active' : '') + '"><span class="icon">' + glyph(({share:'interest',payments:'fund'})[t[0]]||t[0]) + '</span>' + t[2] + '</button>';
       }).join('') + '</nav>';
     bindTopbar();
     $$('[data-route]',root).forEach(b=>b.onclick=()=>{const k=b.dataset.route;if(k==='quick'||k==='more')shortcuts(k==='quick');else switchTab(k);});
@@ -385,6 +390,7 @@
     var v = $('#view');
     if (!v) return;
     v.dataset.page=S.tab;
+    if(S.data.guest)return memberPage(v);
     if(!S.data.guest)$('.topbar .title').dataset.title=({dashboard:"資金總覽",stock:"證券管理",fund:"用款管理",loan:"放貸帳戶",account:"帳目明細",interest:"貸款利息",report:"統計報表"})[S.tab]||"勤洋金流";
     ({ fund:viewFunds, dashboard: viewDashboard, loan: viewLoan, interest: viewInterest, account: viewAccount, stock: viewStock, report: viewReport }[S.tab] || viewDashboard)(v);
   }
@@ -644,15 +650,18 @@
       '<p class="hint">管理者通知寄至 Apps Script 執行帳號。申請者僅在開放期間收到自己申請的撥款通知。</p>'+
       F('申請者收件信箱（留空不寄）','email','email',p.email,'maxlength="150"')+
       '<button class="btn btn-primary btn-block" type="submit">儲存通知設定</button></form>'+
-      '<div class="card"><b>勤洋申請者 · '+(p.enabled?'已開放':'尚未開放')+'</b><p class="hint">只可查看自己的申請及撥款進度。請勿提供管理者金鑰。變更通知設定請先儲存。</p>'+
+      '<div class="card"><b>勤洋申請者 · '+(p.enabled?'已開放':'尚未開放')+'</b><p class="hint">請到「使用者權限管理」核對開放頁面。停用會重設為原有用款權限。請勿提供管理者金鑰。變更通知設定請先儲存。</p>'+
       '<button class="btn btn-block" id="access">'+(p.enabled?'停用並作廢申請者金鑰':'開放並產生申請者金鑰')+'</button></div>',b=>{
         onSubmit(b,d=>fundWrite('prefs',{...d,mail:d.mail==='yes',overdue:d.overdue==='yes'}));
+        if(!S.data.guest&&S.data.member){
+          const manage=document.createElement('button');manage.className='btn btn-block btn-secondary';manage.textContent='使用者權限管理 · 弟弟';manage.onclick=accessForm;b.appendChild(manage);
+        }
         $('#access',b).onclick=async()=>{
-          if(!confirm(p.enabled?'確定停用申請者？':'確定開放申請者？同一申請者可查看過去自行送出的需求。'))return;
+          if(!confirm(p.enabled?'確定停用申請者？':'確認開放申請者？金鑰將可存取以下頁面，包含歷史資料。請先核對操作權限。\n'+(S.data.member?memberTabs(S.data).map(t=>memberPages[t[0]][0]).join('、')||'尚無開放頁面':'自己的用款申請')))return;
           if(S.offline||S.loading)return toast('請先同步',true);
           const key='qyreq_'+fundKey(32);
           try{
-            await fundWrite(p.enabled?'disable':'enable',p.enabled?{}:{key});
+            await fundWrite(p.enabled?'disable':'enable',p.enabled?{}:{key,memberRev:S.data.member?.rev});
             if(!p.enabled&&S.data.funds.enabled)openSheet('申請者專用連線資料','<p>金鑰只顯示一次。請私下提供以下資料，遺失時先停用再重新開放。</p>'+F('App 網址','app','text',location.origin+location.pathname,'readonly')+F('API 網址','url','text',S.cfg.url,'readonly')+F('申請者金鑰','key','text',key,'readonly'));
           }catch(e){toast(e.message,true);}
         };
@@ -1216,7 +1225,7 @@
       if(copyFrom){
         for(const key of ['name','amount','category','note'])$('form',b).elements[key].value=copyFrom[key]??'';
       }
-      if(r){
+      if(r&&(!S.data.guest||(S.data.member.rules.account&2))){
         const duplicate=document.createElement('button');
         duplicate.className='btn btn-block';duplicate.textContent='複製為今天的新帳目';
         duplicate.onclick=()=>accountForm(null,r);b.appendChild(duplicate);
@@ -1417,6 +1426,7 @@
   function bindStockName(b) {
     var nameEl = $('[name="name"]', b), codeEl = $('[name="code"]', b), dl = $('#dl-stocks', b);
     if (!nameEl || !dl) return;
+    if(S.data.guest)return;
     loadStockList().then(function (list) {
       function update() {
         var q = nameEl.value.trim();
@@ -1518,6 +1528,7 @@
         var opts = dir === 'out'
           ? [['none', '不同步'], ['account', '帳目明細（撥給勤洋的營運資金）'], ['loan', '放貸明細（還款到放貸帳戶）']]
           : [['none', '不同步'], ['loan', '從放貸帳戶轉入（放貸明細記一筆出帳）']];
+        if(S.data.guest)opts=[['none','不同步']];
         syncSel.innerHTML = opts.map(function (o) { return '<option value="' + o[0] + '">' + esc(o[1]) + '</option>'; }).join('');
         syncSel.value = opts.some(function (o) { return o[0] === value; }) ? value : 'none';
         $('#fee-wrap', b).hidden = syncSel.value !== 'loan';
@@ -1694,7 +1705,7 @@
   }
 
   function viewReport(v) {
-    var months = Calc.monthly(S.data);
+    var months = S.data.guest?S.data.months:Calc.monthly(S.data);
     var years = [];
     months.forEach(function (m) { var y = m.month.substring(0, 4); if (years.indexOf(y) < 0) years.push(y); });
     if (!S.reportYear || (S.reportYear !== 'all' && years.indexOf(S.reportYear) < 0)) S.reportYear = years[years.length - 1] || 'all';
@@ -1757,12 +1768,106 @@
   }
 
   // ========================= 設定 =========================
+  const memberPages={
+    fund:['自己的用款申請','含本人的撥款進度。刪除為取消未撥款申請。'],
+    account:['帳目明細','含全部營運、借款費用及其他帳目。'],
+    loan:['放貸帳戶','含全部放貸流水、利息扣款與備註。'],
+    interest:['貸款利息','寫入會連動放貸，兩頁須開放相同操作。'],
+    stock:['證券紀錄','全部券商、持股及歷史交易。修改含登記賣出。'],
+    dashboard:['資金總覽','放貸餘額、證券現金、淨市值及營運資金合計。',true],
+    payments:['全體撥款紀錄','所有申請的撥款日期、用途與金額。',true],
+    report:['統計報表','每月交易、損益、利息及費用彙總。',true],
+    share:['分潤試算','淨利、分配比例及雙方金額。',true]
+  };
+  const memberOps=['查看','新增','修改','刪除'];
+  function accessForm(){
+    const c=S.data.member;
+    if(!c)return toast('請同步新版後端',true);
+    const enabled=S.data.funds.enabled;
+    openSheet('使用者權限管理 · 弟弟','<form><div class="warn-box">'+
+      (enabled?'儲存後，所有持有申請者金鑰的人都會套用這組權限。':'申請者尚未開放。可先設定，再從用款提醒頁開放金鑰。')+
+      ' 新增、修改與刪除會變更正式帳務，包含既有紀錄。連動紀錄由管理者處理。</div>'+
+      Object.entries(memberPages).map(([k,[label,desc,summary]])=>
+        '<section class="card"><b>'+label+'</b><div class="hint">'+desc+'</div><div style="display:flex;flex-wrap:wrap;gap:4px">'+
+        memberOps.slice(0,summary?1:4).map((op,i)=>'<label style="display:flex;align-items:center;min-height:44px;flex:1;font-size:14px;white-space:nowrap"><input type="checkbox" style="width:18px;height:18px" aria-label="'+label+op+'" data-pagekey="'+k+'" value="'+(1<<i)+'"'+(c.rules[k]&(1<<i)?' checked':'')+'>'+op+'</label>').join('')+'</div></section>').join('')+
+      '<button class="btn btn-secondary btn-block" type="button" id="member-reset">只保留原有用款權限</button><button class="btn btn-primary btn-block" type="submit">儲存權限</button></form>',b=>{
+      const boxes=$$('[data-pagekey]',b);
+      for(const x of boxes)x.onchange=()=>{
+        const group=boxes.filter(y=>y.dataset.pagekey===x.dataset.pagekey);
+        if(x.checked)group[0].checked=true;
+        else if(x.value==='1')group.forEach(y=>y.checked=false);
+      };
+      $('#member-reset',b).onclick=()=>boxes.forEach(y=>y.checked=y.dataset.pagekey==='fund');
+      onSubmit(b,()=>{
+        const rules={},lines=[];
+        for(const k of Object.keys(memberPages)){
+          const selected=boxes.filter(y=>y.dataset.pagekey===k&&y.checked);
+          rules[k]=selected.reduce((v,y)=>v|Number(y.value),0);
+          if(rules[k])lines.push(memberPages[k][0]+'　'+selected.map(y=>memberOps[Math.log2(Number(y.value))]).join('、'));
+        }
+        if((rules.interest&14)&~rules.loan)return toast('利息連動放貸，請勾選對應放貸權限',true);
+        if(S.offline||S.loading)return toast('請先同步',true);
+        if(confirm('確認儲存弟弟的權限？未列出的頁面不開放。\n'+(lines.join('\n')||'全部關閉')))return write('saveMember',[{rev:c.rev,rules}],'權限已更新');
+      });
+    });
+  }
+  function memberTabs(data){
+    const rules=data.member?.rules||{fund:15};
+    return Object.keys(memberPages).filter(k=>rules[k]&1).map(k=>[k,k,{fund:'用款',share:'分潤',payments:'撥款',dashboard:'總覽'}[k]||TABS.find(t=>t[0]===k)[2]]);
+  }
+  function memberPage(v){
+    const d=S.data,k=S.tab,bits=d.member?.rules[k]??(k==='fund'?15:0);
+    if(!(bits&1)){v.innerHTML='<div class="card">尚未開放頁面，請聯絡管理者。</div>';return;}
+    if(k==='fund'){
+      viewFunds(v);
+      if(!(bits&2))$('#request',v)?.remove();
+      if(!(bits&4))$$('[data-f=edit]',v).forEach(x=>x.remove());
+      if(!(bits&8))$$('[data-f=cancel]',v).forEach(x=>x.remove());
+      return;
+    }
+    if(k==='report')return viewReport(v);
+    const head='<h3>'+memberPages[k][0]+'</h3>';
+    const cards=items=>head+'<div class="stat-grid">'+items.map(([title,value])=>stat(title,money(value))).join('')+'</div>';
+    if(k==='dashboard'){
+      const a=d.overview;
+      v.innerHTML=cards([['放貸帳面餘額',a.loan],['證券帳面現金',a.cash],['持股淨市值',a.net],['累計營運資金',a.ops]])+'<p class="hint">帳面金額含限投資及待交割款，實際可撥款請向管理者確認。</p>';return;
+    }
+    if(k==='share'){
+      const a=d.share;
+      v.innerHTML=cards([['可分潤淨利',a.netProfit],['管理者 '+a.myShare+'%',a.myAmount],['勤洋 '+a.partnerShare+'%',a.partnerAmount]]);return;
+    }
+    const rows=(d[k==='interest'?'interests':k==='loan'?'loans':k==='account'?'accounts':k==='stock'?'stocks':'payments']||[]).slice().reverse();
+    const stock=k==='stock',canEdit=bits&4,canDelete=bits&8,canAdd=bits&2;
+    const auth=r=>!r.srcType&&!r.linkType&&!r.pairId&&!String(r.id).startsWith('fp_')&&(!stock||['股票','資金'].includes(r.kind));
+    const buttons=stock?[[canAdd,'buy','登記買進'],[canAdd,'cash','資金異動'],[canEdit,'sell','登記賣出']]:[[canAdd,'new','新增紀錄']];
+    v.innerHTML=head+(stock?'<div class="chips">'+brokers().map(b=>'<button class="chip '+(b.id===S.broker?'active':'')+'" data-b="'+esc(b.id)+'">'+esc(b.name)+'</button>').join('')+'</div>':'')+
+      '<div class="chips">'+buttons.filter(x=>x[0]&&(!stock||S.broker)).map(x=>'<button class="chip" data-create="'+x[1]+'">'+x[2]+'</button>').join('')+'</div>'+
+      (rows.map((r,i)=>{
+        if(stock&&r.broker!==S.broker)return '';
+        return '<article class="card" style="overflow-wrap:anywhere"><div class="kv"><b>'+esc(r.name||r.purpose||memberPages[k][0])+'</b><b>'+money(stock?r.buyAmount:r.amount)+'</b></div>'+
+          '<div>'+esc(r.date||r.day||r.buyDate)+' '+esc(stock?[r.code,r.method,r.status].join(' '):CAT[r.category]||'')+'</div>'+
+          (stock&&r.kind==='股票'?'<p>'+esc(qtyText(r))+' · 買價 '+esc(r.buyPrice||'—')+(r.sellDate?' · '+esc(r.sellDate)+' 賣出 '+money(r.sellAmount)+' · 損益 '+money(r.pnl):holdingExtra(r))+'</p>':'')+
+          '<p class="hint">'+esc(r.note||'')+'</p>'+
+          (auth(r)&&canEdit?'<button class="chip" data-editrow="'+i+'">修改</button> ':'')+
+          (auth(r)&&canDelete?'<button class="btn btn-sm btn-danger" data-drop="'+i+'">刪除</button>':'')+'</article>';
+      }).join('')||'<p>目前沒有紀錄</p>');
+    const form={loan:loanForm,interest:interestForm,account:accountForm,stock:stockDetail}[k];
+    $$('[data-b]',v).forEach(x=>x.onclick=()=>{S.broker=x.dataset.b;renderView();});
+    $$('[data-create]',v).forEach(x=>x.onclick=()=>({new:form,buy:buyForm,cash:cashForm,sell:sellForm})[x.dataset.create]());
+    $$('[data-editrow]',v).forEach(x=>x.onclick=()=>{form(rows[x.dataset.editrow]);$('#del')?.remove();});
+    $$('[data-drop]',v).forEach(x=>x.onclick=()=>{
+      const r=rows[x.dataset.drop];
+      confirmDelete('確定刪除 '+(r.date||r.buyDate)+' '+(r.name||memberPages[k][0])+' '+money(stock?r.buyAmount:r.amount)+'？'+(k==='interest'?'將同步刪除放貸扣款。':''),'delete'+k[0].toUpperCase()+k.slice(1),[r.id]);
+    });
+  }
+
   function openSettings() {
     if (!S.data) { renderSetupSheet(); return; }
     var s = settings();
     var issues = Calc.healthCheck(S.data);
     var errs = issues.filter(function (i) { return i.level === 'error'; }).length;
     openSheet('設定', '<div class="menu-list">' +
+      '<button type="button" class="btn" data-s="member">使用者權限管理 · 弟弟</button>'+
       '<button type="button" class="btn" data-s="fund">📅 用款提醒與申請者權限</button>' +
       '<button type="button" class="btn" data-s="alerts">🔔 提醒通知<span class="d">' + (s.alertsEnabled ? '開啟' : '關閉') + '・門檻 ' + threshold() + '%</span></button>' +
       '<button type="button" class="btn" data-s="loan">🏦 放款條件<span class="d">' + (n(s.loanRate) ? s.loanRate + '%・每月 ' + s.loanPayDay + ' 號' : '尚未設定') + '</span></button>' +
@@ -1774,7 +1879,7 @@
       '<div class="hint" style="text-align:center;margin-top:6px">伺服器時間 ' + esc(S.data.serverTime || '') + '</div>', function (b) {
       $$('[data-s]', b).forEach(function (btn) {
         btn.addEventListener('click', function () {
-          ({ weekly:backupMenu, fund:fundSettings, alerts: alertsForm, loan: loanTermsForm, brokers: brokerManage, trash: trashView, health: healthView, conn: renderSetupSheet })[btn.getAttribute('data-s')]();
+          ({ member:accessForm, weekly:backupMenu, fund:fundSettings, alerts: alertsForm, loan: loanTermsForm, brokers: brokerManage, trash: trashView, health: healthView, conn: renderSetupSheet })[btn.getAttribute('data-s')]();
         });
       });
     });
