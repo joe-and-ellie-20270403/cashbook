@@ -399,3 +399,40 @@ progress::-webkit-progress-value{background:#109981;border-radius:8px}
  #stock-add{margin-left:auto}
  .positions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 }
+
+.quote-line,.holdings .quote-action{display:none}
+@media(min-width:980px){
+ #app:has(.rail):has(.view:is([data-page=stock],[data-page=dashboard]))>:is(.topbar,.view,.status-line){max-width:2080px;padding-inline:clamp(24px,2vw,48px)}
+ .overview>div{display:contents}
+ .overview .card{align-self:stretch}
+ .overview .schedule{grid-area:1/2}
+ .overview .horizon,.overview .balances{display:flex;flex-direction:column;justify-content:space-between}
+ .overview .balance{flex:1;align-content:center}
+ .overview .progress-card{align-self:start}
+ .overview:has(.progress-card details[open]) .balances{align-self:start}
+ .profits .kv{font-size:16px;gap:15px}
+ .profits .kv b{font-size:20px}
+ #stock-list .positions{display:block}
+ .holdings{border:1px solid var(--border);border-radius:16px;background:var(--card-bg);overflow:hidden;font-variant-numeric:tabular-nums}
+ .holdings .compact-title,.solo>.list-item:not(.quote-action){display:none}
+ .holdings .card,.holdings .quote-action,.holdings summary{display:block;width:100%;margin:0;padding:0;background:transparent;border:0;box-shadow:none;border-radius:0;color:inherit;font:inherit;cursor:pointer}
+ .holdings summary::-webkit-details-marker{display:none}
+ .quote-line{display:grid;grid-template-columns:1.4fr .65fr .95fr 1fr .85fr 1.2fr 1.45fr;align-items:center;gap:8px;text-align:right;padding:13px 20px;border-top:1px solid var(--border);font-size:16px;overflow-wrap:anywhere}
+ .quote-line>:first-child{text-align:left;padding-left:18px;position:relative}
+ .quote-line>:nth-child(2){text-align:center}
+ .quote-line small{display:block;font-size:12px;color:var(--muted);margin-top:3px}
+ .quote-head{background:var(--bg);font-size:14px;color:var(--muted);border:0}
+ .holdings summary .quote-line>:first-child:before{content:'▸';position:absolute;left:0;color:var(--primary-light)}
+ .holdings details[open] .quote-line>:first-child:before{content:'▾'}
+ .holdings :is(summary:hover,details[open]>summary,.quote-action:hover){background:var(--primary-soft)}
+ .holdings details .list-item{margin:8px 18px}
+}
+@media(min-width:980px) and (max-width:1140px){
+ .quote-line{font-size:14px;padding-inline:10px;gap:4px}
+}
+@media(max-width:1299px){.quote-line .wide-col{display:none}}
+@media(min-width:1300px){
+ .quote-line{grid-template-columns:1.4fr .65fr .9fr 1fr .85fr 1.1fr 1.1fr 1.3fr .85fr}
+ .portfolio .stat{padding:20px 24px}
+ .portfolio .stat .value{font-size:26px}
+}

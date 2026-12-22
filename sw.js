@@ -1,5 +1,5 @@
 // 離線快取：App 畫面檔案先用快取、背景更新；API 請求一律走網路（不快取資料）
-var CACHE = 'qy-app-v12';
+var CACHE = 'qy-app-v13';
 var FILES = ['./', 'index.html', 'style.css', 'app.js', 'calc.js', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', function (e) {

@@ -1360,16 +1360,25 @@
         '<div class="amount">' + money(-n(r.buyAmount) + n(r.marginPaid)) + '</div></div>' +
         '<div class="sub">' + tradeDay(r.buyDate) + ' 買進 · ' + qtyText(r) + (r.buyPrice ? ' · 均價 ' + r.buyPrice : '') + '</div>' + holdingExtra(r) + '</div>';
     };
-    box.innerHTML=Array.from(groups.values()).map(rows=>{
-      if(rows.length===1)return detail(rows[0]);
+    const head='<div class="quote-line quote-head"><span>股票</span><span>類別</span><span>股數</span><span>買進均價</span><span>現價</span><span class="wide-col">投入成本</span><span>市值</span><span>未實現損益</span><span class="wide-col">損益率</span></div>';
+    box.innerHTML='<div class="holdings">'+head+Array.from(groups.values()).map(rows=>{
       const r=rows[0],shares=rows.reduce((a,x)=>a+Calc.sharesOf(x),0);
       const avg=shares&&rows.every(x=>x.buyPrice>0)?rows.reduce((a,x)=>a+x.buyPrice*Calc.sharesOf(x),0)/shares:null;
       const vals=rows.map(x=>Calc.valuation(x,priceOf(x.code),threshold()));
-      const gain=vals.every(Boolean)?'未實現 '+money(vals.reduce((a,x)=>a+x.unrealized,0),true):'股價待核對';
+      const known=vals.every(Boolean);
+      const profit=known?vals.reduce((a,x)=>a+x.unrealized,0):null;
+      const cost=rows.reduce((a,x)=>a-n(x.buyAmount)+n(x.marginPaid),0);
+      const market=known?money(vals.reduce((a,x)=>a+x.marketValue,0)):'—';
+      const gain=known?'未實現 '+money(profit,true):'股價待核對';
       const lock=rows.reduce((a,x)=>a+locked(x),0);
-      return '<details class="card"><summary><b>'+esc(r.name)+' · '+esc(r.method)+' · '+money(shares)+' 股</b><div class="sub">'+
-        (avg?'買進均價 '+avg.toFixed(2)+' · ':'')+gain+(lock?' · 抵繳 '+money(lock)+' 股':'')+' · 展開 '+rows.length+' 筆</div></summary>'+rows.map(detail).join('')+'</details>';
-    }).join('');
+      const line='<span class="quote-line"><span><b>'+esc(r.name)+'</b><small>'+esc(r.code||'')+' · '+rows.length+' 筆</small></span>'+
+        '<span>'+esc(r.method)+'</span><span>'+money(shares)+(lock?'<small>抵繳 '+money(lock)+'</small>':'')+'</span>'+
+        '<span>'+(avg?avg.toFixed(2):'—')+'</span><span>'+(known?esc(vals[0].price):'—')+'</span><span class="wide-col">'+money(cost)+'</span><span>'+market+'</span>'+
+        '<b class="'+tone(profit)+'">'+(known?money(profit,true) :'待核對')+'</b><span class="wide-col '+tone(profit)+'">'+(known&&cost>0?pct(profit*100/cost):'—')+'</span></span>';
+      if(rows.length===1)return '<div class="solo"><button type="button" class="list-item quote-action" data-id="'+esc(r.id)+'">'+line+'</button>'+detail(r)+'</div>';
+      return '<details class="card"><summary>'+line+'<span class="compact-title"><b>'+esc(r.name)+' · '+esc(r.method)+' · '+money(shares)+' 股</b><span class="sub" style="display:block">'+
+        (avg?'買進均價 '+avg.toFixed(2)+' · ':'')+gain+(lock?' · 抵繳 '+money(lock)+' 股':'')+' · 展開 '+rows.length+' 筆</span></span></summary>'+rows.map(detail).join('')+'</details>';
+    }).join('')+'</div>';
   }
 
   function drawHistory(box, rows) {
